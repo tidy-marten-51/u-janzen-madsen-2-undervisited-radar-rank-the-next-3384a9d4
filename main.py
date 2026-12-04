@@ -1,33 +1,25 @@
-#!/usr/bin/env python3
-"""Undervisited Radar: rank the Roblox games most likely to pass 100k visits.
+"""Undervisited Radar: rank the next Roblox breakout.
 
-Reads each snapshot from <input>/<id>.in and writes {"ranked": [...]} to
-<output>/<id>.out (input/output dirs overridable via argv).
+Reads one snapshot (games with 14 days of daily visits) and writes the
+ten eligible games (< 25,000 visits) most likely to pass 100,000 visits
+within the next 30 days, likeliest first.
 
-Method (fitted on the 12 public practice snapshots, leave-one-case-out
-validated at 100/100 dev points):
+Method (fitted on the 12 public practice snapshots in the kit):
+  * per game, a robust log-linear trend over the post-release daily counts,
+    iteratively dropping one-day spikes; spike games essentially never break
+    out, so they are vetoed outright;
+  * two small logistic models (established games vs new launches) on the
+    projected 30-day visits vs the visits still needed, growth slope,
+    favorites share, session length and launch level;
+  * the top 40 logistic candidates are re-ranked by a 15-nearest-neighbour
+    vote over the 2,325 practice games (features + breakout labels from the
+    kit's public examples, embedded below as TRAIN_DATA);
+  * the number of picks maximises the exact expected checker score under the
+    Poisson-binomial breakout-count distribution implied by the probabilities;
+  * a week-strength gate (platform drift + share of established games
+    growing) answers with an empty list on a week where nothing can break out.
 
-* Each game gets a breakout probability from one of two small logistic
-  models, one for established games (8+ days since release) and one for
-  new launches (under 8 days).
-* Established games: a robust log-linear fit of the 14 daily counts
-  (iteratively dropping one-day spikes) gives the growth slope and the
-  current level.  The model weighs slope, projected 30-day visits vs the
-  visits still needed to reach 100k, favorites share, session length and
-  the spike residual.  Hard gates crush the probability of spike games
-  (a one-day spike that fades), of games whose last two days fell well
-  below the days before, and of games whose peak is days old.
-* New launches: the launch size, whether it sits in the 500-1500
-  visits/day band, favorites share and session length inside that band,
-  the launch trend and the number of days of history.
-* Week strength: platform-wide drift (last 7 days vs first 7 days over
-  all games) plus the share of established games that are growing.
-  On a weak week the snapshot is a "nothing broke out" week and the
-  answer is an empty list.
-* List length: the number of picks maximises the expected checker score
-  under the Poisson-binomial distribution of the number of breakouts
-  implied by the probabilities, capped at the number of games whose
-  probability clears 0.27 and at 10.
+Stdlib only, fully deterministic, no network, no randomness.
 """
 
 import json
@@ -35,317 +27,2630 @@ import math
 import os
 import sys
 
-# Logistic weights fitted on the 12 practice snapshots (see module docstring).
-OLD_W = [
-    -0.548859704349488,
-    1.2906284425410082,
-    1.4929940040249634,
-    0.43746673525185426,
-    0.560829543001553,
-    -0.16380429636599772,
-    -0.5261607496599078,
-    -0.5475543409902658,
-    -0.5976094075531637,
-    -0.04767997736776832,
-    -0.4047930292369945,
-]
-YOUNG_W = [
-    -1.445101379206736,
-    -0.9611753657362399,
-    -0.02982942941661967,
-    -0.12751120305357003,
-    -0.13083377438775828,
-    -0.4192977964336596,
-    0.34204601751937985,
-    -0.30315962281698794,
-    0.33728125404007436,
-    -0.7964686718572689,
-    0.26325431348990835,
-    0.8017217279928938,
-]
+# --- fitted constants (logistic models, fit on the 12 public practice weeks)
+EST_W = [-5.364514, 0.958967, 0.51726, 0.429024, 0.237147, -0.229471, -0.59749, 0.661734]
+EST_MU = [-3.296898, 0.010015, 0.052471, 14.004379, 0.764106, 0.586255, 4.363274]
+EST_SD = [2.206088, 0.069549, 0.029638, 7.737564, 0.841725, 0.825413, 1.501825]
+NEW_W = [-4.048561, 0.474398, 0.366245, 0.391366, 0.312453, 0.459646, -0.601246, 0.228554]
+NEW_MU = [-2.21221, -0.002267, 0.05245, 13.364583, 5.815718, 3.351562, 5.848418]
+NEW_SD = [1.262476, 0.04416, 0.030883, 7.77942, 1.023406, 1.646919, 1.031631]
+# k-NN standardisation, feature order:
+# logratio, slope, fav, sess, loglevel, jump, maxres,
+# logratio_s, slope_s, hist, logmean, is_new
+KNN_MU = [-2.991282, 0.007979, 0.052467, 13.89871, 4.603162, 0.667311, 0.505418, -3.280035, 0.004995, 11.931613, 4.697081, 0.165161]
+KNN_SD = [2.352899, 0.093253, 0.029847, 7.748136, 1.531934, 0.801776, 0.776912, 1.84757, 0.043445, 4.02776, 1.556628, 0.371326]
 
-WEEK_THR = 1.18      # week-strength below this -> empty list (nothing week)
-PICK_FLOOR = 0.27    # a pick must clear this probability to count for k
-MAX_PICKS = 10
-BREAKOUT_AT = 100000
-ELIGIBLE_UNDER = 25000
+SCALE = 0.7      # shrink probabilities before the pick-count decision
+SCREEN = 40      # logistic shortlist re-ranked by k-NN
+KNN_K = 15
+WTS = [1.0 / math.log2(i + 2) for i in range(10)]
 
 
-def log_slope(xs, ys):
-    """Least-squares slope of ys against xs (xs distinct, len >= 2)."""
+def _ols(xs, ys):
     n = len(xs)
     mx = sum(xs) / n
     my = sum(ys) / n
-    den = sum((x - mx) ** 2 for x in xs)
-    if den == 0.0:
-        return 0.0
-    return sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / den
+    sxx = sum((x - mx) ** 2 for x in xs)
+    if sxx <= 0.0:
+        return 0.0, my
+    b = sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / sxx
+    return b, my - b * mx
 
 
-def robust_fit(daily):
-    """Log-linear fit of daily visits, dropping one-day spikes.
-
-    Returns (slope, fitted level at the last day, max residual, n_nonzero).
-    A spike day sits far above the trend line and is dropped, so the
-    slope and level describe the underlying trajectory, not the spike.
-    """
-    pts = [(i, math.log(v)) for i, v in enumerate(daily) if v > 0]
-    if len(pts) < 2:
-        return 0.0, sum(daily) / max(len(daily), 1), 0.0, len(pts)
-    keep = list(pts)
+def _robust_fit(post):
+    """Log-linear fit of log(daily+1); iteratively drop one-day spikes.
+    Returns (slope, fitted level at last day, max residual, n dropped, n)."""
+    n = len(post)
+    xs = list(range(n))
+    ys = [math.log(v + 1.0) for v in post]
+    keep = [True] * n
+    b = 0.0
+    a = ys[0] if ys else 0.0
     for _ in range(4):
-        if len(keep) < 3:
+        kx = [x for x, k in zip(xs, keep) if k]
+        ky = [y for y, k in zip(ys, keep) if k]
+        if len(kx) < 3:
             break
-        xs = [p[0] for p in keep]
-        ys = [p[1] for p in keep]
-        sl = log_slope(xs, ys)
-        mx = sum(xs) / len(xs)
-        my = sum(ys) / len(ys)
-        inter = my - sl * mx
-        worst_i = -1
-        worst_r = 0.0
-        for idx, (x, y) in enumerate(keep):
-            r = y - (inter + sl * x)
-            if r > worst_r:
-                worst_r = r
-                worst_i = idx
-        if worst_r > 1.0:
-            del keep[worst_i]
+        b, a = _ols(kx, ky)
+        resid = [y - (a + b * x) for x, y in zip(xs, ys)]
+        worst = -1
+        worst_r = -1e18
+        for i, k in enumerate(keep):
+            if k and resid[i] > worst_r:
+                worst_r = resid[i]
+                worst = i
+        if worst_r > 1.0 and sum(keep) > 3:
+            keep[worst] = False
         else:
             break
-    xs = [p[0] for p in keep]
-    ys = [p[1] for p in keep]
-    sl = log_slope(xs, ys)
-    mx = sum(xs) / len(xs)
-    my = sum(ys) / len(ys)
-    inter = my - sl * mx
-    level = math.exp(inter + sl * (len(daily) - 1))
-    max_resid = max(y - (inter + sl * x) for x, y in pts)
-    return sl, level, max_resid, len(pts)
+    kx = [x for x, k in zip(xs, keep) if k]
+    ky = [y for y, k in zip(ys, keep) if k]
+    if len(kx) >= 2:
+        b, a = _ols(kx, ky)
+    elif ky:
+        b, a = 0.0, ky[0]
+    resid = [y - (a + b * x) for x, y in zip(xs, ys)]
+    level = max(math.exp(a + b * (n - 1)) - 1.0, 0.0)
+    return b, level, max(resid) if resid else 0.0, sum(1 for k in keep if not k), n
 
 
-def recent_decline(daily):
-    """Mean of the last 2 days over the mean of the 3 days before them."""
-    if len(daily) < 5:
+def game_features(g):
+    d = g["daily_visits"]
+    n = len(d)
+    age = g["days_since_release"]
+    hist = age if age < n else n
+    post = d[n - hist:] if hist > 0 else d
+    visits = g["visits"]
+    fav = g["favorites"] / visits if visits > 0 else 0.0
+    sess = g["avg_session_min"]
+    slope, level, maxres, ndropped, _hn = _robust_fit(post)
+    needed = 100000 - visits
+    if needed < 1:
+        needed = 1
+    bc = slope
+    if bc < -0.05:
+        bc = -0.05
+    elif bc > 0.30:
+        bc = 0.30
+    proj = 0.0
+    for t in range(1, 31):
+        proj += level * math.exp(bc * t)
+    logratio = math.log(proj / needed) if proj > 1.0 else math.log(1.0 / needed)
+    # shrunk-slope projection: short histories give a noisy slope estimate,
+    # so shrink it toward 0 before extrapolating.
+    bs = slope * hist / (hist + 8.0)
+    bsc = bs
+    if bsc < -0.05:
+        bsc = -0.05
+    elif bsc > 0.30:
+        bsc = 0.30
+    projs = 0.0
+    for t in range(1, 31):
+        projs += level * math.exp(bsc * t)
+    logratio_s = math.log(projs / needed) if projs > 1.0 else math.log(1.0 / needed)
+    arr = sorted(post)
+    if not arr:
+        med = 0.0
+    elif len(arr) % 2 == 1:
+        med = float(arr[len(arr) // 2])
+    else:
+        med = (arr[len(arr) // 2 - 1] + arr[len(arr) // 2]) / 2.0
+    mx = max(post) if post else 0.0
+    jump = math.log((mx + 1.0) / (med + 1.0))
+    jr = 0.0
+    for i in range(len(post) - 1):
+        if post[i] > 0:
+            r = post[i + 1] / post[i]
+            if r > jr:
+                jr = r
+    logjump = math.log(jr) if jr > 0 else 0.0
+    if len(post) >= 6:
+        last3 = sum(post[-3:]) / 3.0
+        prev = sum(post[:-3]) / (len(post) - 3)
+        recency = math.log((last3 + 1.0) / (prev + 1.0))
+    else:
+        recency = 0.0
+    lastres = math.log((post[-1] + 1.0) / (level + 1.0)) if level > 0 else 0.0
+    mean_post = sum(post) / len(post) if post else 0.0
+    return {
+        "id": g["id"], "visits": visits, "fav": fav, "sess": sess, "age": age,
+        "slope": slope, "level": level, "maxres": maxres, "ndropped": ndropped,
+        "logratio": logratio, "logratio_s": logratio_s, "slope_s": bs,
+        "last": post[-1] if post else 0, "mean_post": mean_post,
+        "new": age < 8, "hist": hist,
+        "jump": jump, "logjump": logjump, "recency": recency, "lastres": lastres,
+        "loglevel": math.log(level) if level > 1.0 else 0.0,
+        "logmean": math.log(mean_post) if mean_post > 1.0 else 0.0,
+    }
+
+
+def spike_veto(f):
+    # spike games essentially never break out (0/240 in the practice data)
+    return f["maxres"] > 1.0 or f["jump"] > 2.5 or f["logjump"] > 1.2
+
+
+def _sigmoid(z):
+    if z < -30.0:
+        return 0.0
+    if z > 30.0:
         return 1.0
-    recent = (daily[-1] + daily[-2]) / 2.0
-    prev = sum(daily[-5:-2]) / 3.0
-    return recent / max(prev, 1.0)
-
-
-def sigmoid(z):
-    z = max(-30.0, min(30.0, z))
     return 1.0 / (1.0 + math.exp(-z))
 
 
-def dot(weights, feats):
-    return sum(w * x for w, x in zip(weights, feats))
-
-
-def game_prob(game):
-    """Breakout probability for one eligible game.
-
-    The robust fit is computed once per game in rank_snapshot and cached
-    on the game dict, so this never refits the same series twice.
-    """
-    daily = game["daily"]
-    visits = game["visits"]
-    fav = game["favorites"] / max(visits, 1)
-    sess = game["sess"]
-    days = game["days"]
-    need = BREAKOUT_AT - visits
-    slope = game["slope"]
-    level = game["level"]
-    max_resid = game["max_resid"]
-    nnz = game["nnz"]
-    last = daily[-1] if daily else 0
-
-    if days >= 8:
-        lfit = max(level, 1.0)
-        r = min(max(slope, -0.2), 0.25)
-        proj = math.log(lfit * 30.0 / max(need, 1))
-        if daily:
-            peak = max(range(len(daily)), key=lambda i: daily[i])
-            peak_age = len(daily) - 1 - peak
-        else:
-            peak_age = 0
-        feats = [
-            1.0,
-            r * 10.0,
-            proj,
-            min(fav, 0.15) * 10.0,
-            min(sess, 25.0) / 10.0,
-            max(0.0, sess - 25.0) / 10.0,
-            math.log(max(days, 1)) / 3.0,
-            min(max_resid, 1.0),
-            1.0 if peak_age >= 3 else 0.0,
-            r * proj,
-            math.log(lfit) / 7.0,
-        ]
-        p = sigmoid(dot(OLD_W, feats))
-        # Spike games never break out: a big positive residual means the
-        # recent level is a fading one-day spike, not real growth.
-        if max_resid > 1.0:
-            p *= 0.03
-        elif max_resid > 0.5:
-            p *= 0.4
-        # A game already falling off a cliff does not come back.
-        if recent_decline(daily) < 0.7:
-            p *= 0.3
-        return p
-
-    # New launch: little history, so judge the launch itself.
-    last_c = max(last, 1.0)
-    nz = [v for v in daily if v > 0]
-    if nz:
-        rising = math.log(last_c / max(nz[0], 1))
+def logistic_p(f):
+    if f["new"]:
+        vals = [f["logratio_s"], f["slope_s"], f["fav"], f["sess"],
+                f["loglevel"], f["hist"], f["logmean"]]
+        w, mu, sd = NEW_W, NEW_MU, NEW_SD
     else:
-        rising = 0.0
-    band = 1.0 if 500 <= last_c < 1500 else 0.0
-    big = 1.0 if last_c >= 1500 else 0.0
-    fav10 = min(fav, 0.15) * 10.0
-    sess10 = min(sess, 25.0) / 10.0
-    feats = [
-        1.0,
-        math.log(min(last_c, 1500.0)) / 7.0,
-        band,
-        big,
-        fav10,
-        sess10,
-        min(max(slope, -0.5), 0.5) * 5.0,
-        1.0 if days >= 6 else 0.0,
-        min(max(rising, -2.0), 2.0),
-        nnz / 7.0,
-        band * fav10,
-        band * sess10,
-    ]
-    return sigmoid(dot(YOUNG_W, feats))
+        vals = [f["logratio"], f["slope"], f["fav"], f["sess"],
+                f["jump"], f["maxres"], f["loglevel"]]
+        w, mu, sd = EST_W, EST_MU, EST_SD
+    z = w[0]
+    for wi, xi, mi, si in zip(w[1:], vals, mu, sd):
+        z += wi * (xi - mi) / si
+    return _sigmoid(z)
 
 
-def week_strength(games, all_games):
-    """Platform drift + share of established games that are growing."""
-    ndays = 0
-    for g in all_games:
-        ndays = max(ndays, len(g["daily"]))
-    tot = [0] * ndays
-    for g in all_games:
-        for i, v in enumerate(g["daily"]):
-            tot[i] += v
-    first = sum(tot[:7])
-    last = sum(tot[7:])
-    plat = last / max(first, 1)
-    grown = 0
-    base = 0
-    for g in games:
-        if g["days"] >= 8 and g["level"] >= 200:
-            base += 1
-            if g["slope"] >= 0.07:
-                grown += 1
-    frac = grown / base if base else 0.0
-    return plat + frac
+def _knn_vector(f):
+    vals = [f["logratio"], f["slope"], f["fav"], f["sess"], f["loglevel"],
+            f["jump"], f["maxres"], f["logratio_s"], f["slope_s"],
+            f["hist"], f["logmean"], 1.0 if f["new"] else 0.0]
+    return tuple((v - m) / s for v, m, s in zip(vals, KNN_MU, KNN_SD))
 
 
-def bo_distribution(probs):
-    """Poisson-binomial distribution of the breakout count, capped at 10."""
-    dist = [1.0]
-    for p in probs:
-        nxt = [0.0] * min(len(dist) + 1, 11)
-        for i, pr in enumerate(dist):
-            nxt[i] += pr * (1.0 - p)
-            if i + 1 <= 10:
-                nxt[i + 1] += pr * p
-            else:
-                nxt[10] += pr * p
-        dist = nxt
+def _knn_probs(queries):
+    out = []
+    for q in queries:
+        scored = []
+        for idx, (vec, label) in enumerate(TRAIN_STD):
+            scored.append((math.dist(q, vec), idx, label))
+        scored.sort(key=lambda t: (t[0], t[1]))
+        wsum = 0.0
+        psum = 0.0
+        for d, _idx, label in scored[:KNN_K]:
+            w = 1.0 / (d + 0.1)
+            wsum += w
+            psum += w * label
+        out.append(psum / wsum if wsum > 0.0 else 0.0)
+    return out
+
+
+def _pmf_trunc(ps, exclude, bmax):
+    dist = [1.0] + [0.0] * bmax
+    for j, p in enumerate(ps):
+        if j == exclude:
+            continue
+        for b in range(bmax, 0, -1):
+            dist[b] = dist[b] * (1.0 - p) + dist[b - 1] * p
+        dist[0] *= (1.0 - p)
     return dist
 
 
-def choose_k(probs):
-    """Pick count maximising the expected checker score."""
-    if not probs:
-        return 0
-    dist = bo_distribution(probs)
-    w = [1.0 / math.log2(i + 1) for i in range(1, 11)]
-    best_k = 1
-    best_es = -1.0
-    for k in range(1, min(MAX_PICKS, len(probs)) + 1):
-        enum = sum(probs[i] * w[i] for i in range(k))
-        eden = 0.0
-        for b, pb in enumerate(dist):
-            n = max(k, min(b, MAX_PICKS))
-            eden += pb * sum(w[:n])
-        es = enum / eden if eden > 0 else 0.0
-        if es > best_es:
-            best_es = es
-            best_k = k
-    strong = sum(1 for p in probs if p >= PICK_FLOOR)
-    k = min(best_k, strong)
-    return max(1, k)
+def expected_k(pick_ps, all_ps, pick_idx):
+    """Pick count maximising the exact expected checker score."""
+    tot = sum(all_ps)
+    bmax = min(len(all_ps), max(30, int(tot + 6.0 * math.sqrt(tot + 1.0) + 10)))
+    full = _pmf_trunc(all_ps, -1, bmax)
+    best_k, best_s = 0, full[0]
+    loo = [_pmf_trunc(all_ps, pick_idx[i], bmax)
+           for i in range(min(10, len(pick_ps)))]
+    for k in range(1, min(10, len(pick_ps)) + 1):
+        total = 0.0
+        for b in range(1, bmax + 1):
+            m = k if k > b else b
+            if m > 10:
+                m = 10
+            denom = 0.0
+            for i in range(m):
+                denom += WTS[i]
+            num = 0.0
+            for i in range(k):
+                num += WTS[i] * pick_ps[i] * loo[i][b - 1]
+            total += num / denom
+        if total > best_s + 1e-12:
+            best_s, best_k = total, k
+    return best_k
 
 
-def rank_snapshot(snap):
-    """Return the ranked list of game ids for one snapshot."""
-    raw = snap.get("games", [])
-    all_games = []
-    for g in raw:
-        daily = g.get("daily_visits") or []
-        all_games.append(
-            {
-                "id": g.get("id", ""),
-                "visits": g.get("visits", 0),
-                "favorites": g.get("favorites", 0),
-                "sess": float(g.get("avg_session_min", 0.0) or 0.0),
-                "days": g.get("days_since_release", 14),
-                "daily": daily,
-            }
-        )
-    # Fit each game's trajectory once; the fit feeds both the
-    # week-strength computation and the per-game probability.
-    for g in all_games:
-        slope, level, max_resid, nnz = robust_fit(g["daily"])
-        g["slope"] = slope
-        g["level"] = level
-        g["max_resid"] = max_resid
-        g["nnz"] = nnz
-    elig = [g for g in all_games if g["visits"] < ELIGIBLE_UNDER]
-    if not elig:
-        return []
-    # A weak week is a nothing-broke-out week: answer empty.  Tiny
-    # snapshots (the brief's example) carry no week signal, so the rule
-    # only applies to full-size snapshots.
-    if len(all_games) >= 100 and week_strength(elig, all_games) < WEEK_THR:
-        return []
-    scored = []
-    for g in elig:
-        p = game_prob(g)
-        scored.append((p, g["id"]))
-    scored.sort(key=lambda t: (-t[0], t[1]))
-    probs = [p for p, _ in scored]
-    k = choose_k(probs)
-    return [gid for _, gid in scored[:k]]
+def rank_snapshot(games_all):
+    elig = [g for g in games_all if g["visits"] < 25000]
+    if len(elig) >= 100:
+        # week-strength gate: platform drift + share of established games growing
+        tf = 0
+        tl = 0
+        for g in games_all:
+            d = g["daily_visits"]
+            tf += sum(d[:7])
+            tl += sum(d[-7:])
+        drift = tl / tf if tf > 0 else 0.0
+        est_slopes = 0
+        est_growing = 0
+        for g in elig:
+            if g["days_since_release"] >= 8:
+                est_slopes += 1
+                if game_features(g)["slope"] > 0.05:
+                    est_growing += 1
+        grow = est_growing / est_slopes if est_slopes > 0 else 0.0
+        if drift < 1.075 and grow < 0.10:
+            return []
+    feats = [game_features(g) for g in elig]
+    probs = [0.002 if spike_veto(f) else logistic_p(f) for f in feats]
+    order = sorted(range(len(elig)), key=lambda i: -probs[i])
+    top = order[:SCREEN]
+    queries = [_knn_vector(feats[i]) for i in top]
+    kp = _knn_probs(queries)
+    final = list(probs)
+    for idx, p in zip(top, kp):
+        if not spike_veto(feats[idx]):
+            final[idx] = p
+    items = sorted(range(len(elig)), key=lambda i: -final[i])
+    ranked = [final[i] * SCALE for i in items]
+    allp = [final[i] * SCALE for i in range(len(elig))]
+    k = expected_k(ranked[:10], allp, items[:10])
+    return [elig[i]["id"] for i in items[:k]]
 
 
-def main(argv):
-    # The sandbox mounts the case at /input and /output.  The process
-    # driver used by grade-local instead passes the same directories
-    # through MAKEFUN_INPUT_DIR / MAKEFUN_OUTPUT_DIR, so honour those
-    # (and explicit argv paths) before falling back to the mounts.
-    in_dir = argv[1] if len(argv) > 1 else os.environ.get("MAKEFUN_INPUT_DIR", "/input")
-    out_dir = argv[2] if len(argv) > 2 else os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
+def main():
+    in_dir = os.environ.get("MAKEFUN_INPUT_DIR")
+    if not in_dir:
+        in_dir = sys.argv[1] if len(sys.argv) > 1 else "/input"
+    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR")
+    if not out_dir:
+        out_dir = sys.argv[2] if len(sys.argv) > 2 else "/output"
     os.makedirs(out_dir, exist_ok=True)
-    names = sorted(
-        n for n in os.listdir(in_dir) if n.endswith(".in")
-    ) if os.path.isdir(in_dir) else []
-    for name in names:
-        case_id = name[: -len(".in")]
-        with open(os.path.join(in_dir, name), "r", encoding="utf-8") as fh:
-            snap = json.load(fh)
-        ranked = rank_snapshot(snap)
-        out_path = os.path.join(out_dir, case_id + ".out")
-        with open(out_path, "w", encoding="utf-8") as fh:
-            fh.write(json.dumps({"ranked": ranked}) + "\n")
-    return 0
+    names = sorted(fn for fn in os.listdir(in_dir) if fn.endswith(".in"))
+    for fn in names:
+        try:
+            with open(os.path.join(in_dir, fn), "r", encoding="utf-8") as fh:
+                snap = json.load(fh)
+            picks = rank_snapshot(snap.get("games", []))
+        except Exception:
+            picks = []
+        with open(os.path.join(out_dir, fn[:-3] + ".out"), "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"ranked": picks}) + "\n")
 
+
+# --- k-NN training data: 2,325 eligible games from the 12 public practice
+# snapshots. Columns: logratio, slope, fav, sess, loglevel, jump, maxres,
+# logratio_s, slope_s, hist, logmean, is_new, label (1 = broke out).
+TRAIN_DATA = """
+-7.17,-0.01,0,3.9,1.13,0.22,0.15,-7.09,-0.01,11,1.21,0,0
+-3.5,0.02,0.04,8.7,4.28,0.31,0.31,-3.62,0.01,14,4.16,0,0
+-3.72,-0.01,0.03,4.1,4.38,0.43,0.41,-3.69,0,14,4.44,0,0
+0.89,0.11,0.02,4.4,6.84,0.83,0.31,0.06,0.07,14,6.25,0,0
+-3.59,0,0.05,8.9,4.52,0,0,-3.59,0,1,4.52,1,0
+-4.88,0.01,0.01,2.9,3.01,0.3,0.3,-4.95,0.01,14,2.95,0,0
+-3.59,-0.01,0.07,10,4.58,3.55,3.65,-3.54,-0.01,14,5.92,0,0
+-1.32,-0.02,0.04,7.8,6.97,0.1,0.1,-1.17,-0.01,4,7,1,0
+-1.23,-0.06,0.08,19.9,7.3,0.25,0.19,-1.08,-0.04,11,7.65,0,0
+-6.52,-0.01,0.04,10.9,1.75,0.54,0.46,-6.46,-0.01,14,1.85,0,0
+-2.8,0.07,0.01,3.9,4.01,2.51,2.05,-3.3,0.04,14,4.14,0,0
+-2.9,0,0.04,10.9,5.13,0.41,0.39,-2.88,0,14,5.17,0,0
+-2.81,-0.1,0.07,15.3,5.82,0.62,0.24,-2.81,-0.06,14,6.56,0,0
+-3.6,-0.01,0.04,9.1,4.63,0.41,0.43,-3.55,-0.01,14,4.71,0,0
+-4.08,-0.08,0.03,9.4,4.6,0.55,0.21,-4.08,-0.05,14,5.19,0,0
+-0.47,0.05,0.03,12.1,6.58,0.3,0.52,-0.83,0.03,14,6.28,0,0
+-4.28,-0.03,0.03,6.8,4.23,3.01,3.22,-4.11,-0.02,14,5.82,0,0
+-4.08,-0.2,0.03,7.4,4.69,0.68,0.13,-4.08,-0.09,7,5.4,1,0
+-1.63,0.03,0.03,17.8,5.69,2.13,2.04,-1.85,0.02,14,6.18,0,0
+-6.31,-0.02,0.04,9.6,2.06,0.44,0.25,-6.21,-0.01,14,2.21,0,0
+-2.31,-0.04,0.1,15.2,6.18,0.39,0.19,-2.12,-0.02,14,6.45,0,0
+-7.04,0,0.04,9.8,1.11,0.22,0.21,-7.02,0,14,1.15,0,0
+0.13,0.12,0.03,22,5.82,2.15,2.03,-0.81,0.08,14,5.74,0,0
+-4.29,-0.08,0.04,17.5,4.43,0.78,0.19,-4.29,-0.05,14,5.05,0,0
+-1.31,0.08,0.05,20.1,5.34,0.04,0,-2.51,0.02,2,5.3,1,0
+-4.59,-0.01,0.06,11,3.56,0.42,0.38,-4.56,0,14,3.61,0,0
+-4.47,-0.41,0.01,4.4,4.32,0.48,0.02,-4.47,-0.11,3,4.79,1,0
+-1.68,0.09,0.16,39.5,4.79,0.18,0.07,-2.93,0.02,3,4.71,1,0
+-2.77,-0.03,0.09,25.6,5.47,0.37,0.24,-2.64,-0.02,14,5.67,0,0
+-2.85,0,0.04,12.3,5.26,0,0,-2.85,0,1,5.26,1,0
+-6.33,0,0.06,17.5,1.75,0.25,0.31,-6.34,0,14,1.76,0,0
+-6.29,0.01,0.03,11.6,1.56,0.24,0.26,-6.38,0.01,14,1.47,0,0
+-2.52,-0.01,0.03,14.2,5.76,0.17,0.15,-2.4,0,4,5.79,1,0
+-2.11,-0.01,0.04,17.9,6.05,0.29,0.29,-2.04,-0.01,14,6.15,0,0
+-5.79,-0.03,0.07,21.2,2.7,0.43,0.37,-5.66,-0.02,14,2.91,0,0
+-3.69,-0.1,0.05,21.6,5.03,0.74,0.15,-3.69,-0.06,14,5.75,0,0
+-4.53,-0.06,0.05,5.8,4.24,0.7,0.26,-4.41,-0.04,14,4.71,0,0
+-3.7,0.01,0.05,12.4,3.95,0.34,0.33,-3.79,0.01,14,3.88,0,0
+-3.8,0,0.07,15.2,4.09,0.3,0.32,-3.81,0,14,4.08,0,0
+-3.87,-0.03,0.02,4.4,4.57,0.39,0.35,-3.74,-0.02,14,4.76,0,0
+-5.91,-0.03,0.05,13.7,2.6,0.15,0.26,-5.75,-0.02,14,2.84,0,0
+0.87,0.08,0.05,20.6,7.26,0.74,0.27,0.3,0.05,14,6.81,0,1
+-3.94,0,0.08,23.9,4.04,2.28,2.34,-3.96,0,14,4.69,0,0
+-3.64,-0.08,0.04,33,5.15,0.16,0.03,-3.27,-0.02,3,5.23,1,0
+-3.16,-0.03,0.04,6.3,5.34,0.18,0.14,-2.88,-0.01,3,5.37,1,0
+-3.99,0,0.05,16.6,4.03,0.25,0.24,-3.97,0,14,4.07,0,0
+-4.13,-0.03,0.02,3.9,4.36,3.06,3.29,-3.98,-0.02,14,5.49,0,0
+-6.17,0.01,0.14,31.3,1.75,0.29,0.22,-6.24,0.01,14,1.68,0,0
+-5.5,-0.01,0.12,25.9,2.81,0.38,0.27,-5.42,-0.01,14,2.93,0,0
+-3.32,0,0.02,9.7,4.74,0.2,0.25,-3.33,0,14,4.74,0,0
+-7.32,-0.02,0.04,10.8,1.07,0.56,0.33,-7.22,-0.01,14,1.25,0,0
+-1.68,0.04,0.14,17.8,5.81,0.02,0,-2.18,0.01,2,5.79,1,0
+-5.19,0.02,0.09,14.5,2.64,0.25,0.25,-5.29,0.01,14,2.54,0,0
+-2.75,-0.02,0.07,16.6,5.61,0.34,0.3,-2.63,-0.02,14,5.78,0,0
+-2.68,-0.02,0.03,8.1,5.71,0.27,0.27,-2.56,-0.01,13,5.86,0,0
+-5.64,-0.02,0.07,45.4,2.75,0.38,0.4,-5.54,-0.01,14,2.91,0,0
+-4.68,-0.11,0.03,9.2,4.08,0.9,0.17,-4.68,-0.07,14,4.88,0,0
+-2.76,-0.09,0.01,5.1,5.76,0.84,0.13,-2.76,-0.06,14,6.45,0,0
+-0.26,0.07,0.07,16.8,6.54,0.68,0.21,-0.75,0.04,14,6.15,0,0
+-7.31,-0.03,0.06,15.8,1.24,0.37,0.24,-7.16,-0.02,14,1.52,0,0
+-6.23,-0.02,0.04,9.6,2.21,0.22,0.26,-6.11,-0.01,14,2.38,0,0
+-2.89,0.04,0.04,17.1,4.57,2.08,1.95,-3.12,0.02,14,4.88,0,0
+-2.49,0,0.07,39.5,5.49,0.51,0.5,-2.47,0,14,5.56,0,0
+-3.73,-0.02,0.02,12.5,4.49,0.47,0.44,-3.64,-0.01,14,4.62,0,0
+-1.37,0.07,0.01,5.4,5.29,2.6,2.08,-1.9,0.05,14,5.58,0,0
+-5.65,-0.01,0.06,13.6,2.64,0.36,0.32,-5.59,-0.01,14,2.75,0,0
+-3.13,-0.16,0.03,7.8,5.57,1.25,0.28,-3.13,-0.1,12,6.64,0,0
+-2.19,-0.01,0.02,2.5,5.97,0.31,0.25,-2.12,-0.01,14,6.08,0,0
+-2.66,-0.08,0.04,10.4,6.01,0.59,0.22,-2.66,-0.05,14,6.62,0,0
+-3.7,-0.07,0.1,31.5,5.06,0.6,0.39,-3.61,-0.04,14,5.55,0,0
+-2.39,-0.02,0.04,5.8,5.9,0.17,0.19,-2.29,-0.01,14,6.03,0,0
+-2.64,-0.03,0.05,32,5.7,3.23,3.55,-2.47,-0.02,14,7.25,0,0
+-3.58,-0.13,0.07,14.8,5.21,0.13,0.17,-3.39,-0.03,3,5.35,1,0
+-2.19,0,0.03,9.9,5.92,0,0,-2.19,0,1,5.92,1,0
+-3.6,-0.1,0.03,14.7,5.15,0.6,0.28,-3.6,-0.06,13,5.83,0,0
+-4.37,-0.11,0.07,22.6,4.37,0.86,0.4,-4.37,-0.07,14,5.17,0,0
+0.14,0.07,0.11,34.3,6.97,0.6,0.21,-0.33,0.04,14,6.58,0,0
+-4.89,0,0.06,17.1,3.15,0.29,0.29,-4.92,0,14,3.14,0,0
+-3.06,-0.09,0.03,9.8,5.69,0.47,0.14,-3.04,-0.05,10,6.12,0,0
+-4.87,0.01,0.1,30.6,3.06,0.25,0.27,-4.91,0.01,14,3.02,0,0
+-2.9,-0.03,0.06,14.8,5.48,0.48,0.47,-2.76,-0.02,14,5.7,0,0
+0.32,0.1,0.01,3.2,6.44,0.74,0.28,-0.46,0.06,14,5.87,0,0
+-6.09,-0.03,0.02,8.5,2.34,0.34,0.3,-5.96,-0.02,14,2.54,0,0
+-1.06,0.08,0.05,11.1,5.41,0.62,0.5,-1.61,0.05,14,4.98,0,0
+-4.46,-0.1,0.06,15.2,4.32,0.31,0.1,-4.46,-0.05,9,4.77,0,0
+-0.87,0.11,0.05,18.5,5.18,0.77,0.25,-1.7,0.07,14,4.59,0,0
+-1.79,-0.05,0.03,6.3,6.76,0.42,0.26,-1.58,-0.03,14,7.13,0,0
+-1.47,0.01,0.03,8.3,6.13,0.44,0.46,-1.56,0.01,14,6.06,0,0
+-4.39,0.01,0.05,10.9,3.55,0.3,0.25,-4.43,0,14,3.51,0,0
+-5.87,-0.01,0.08,13.6,2.42,0.33,0.26,-5.8,-0.01,14,2.51,0,0
+-2.74,0.04,0.03,7.5,4.67,0.38,0.3,-3.22,0.01,4,4.63,1,0
+-1.04,0.09,0.03,6.5,5.4,0.6,0.34,-1.7,0.06,14,4.9,0,0
+-3.57,-0.01,0.11,24.4,4.58,0.24,0.28,-3.53,0,14,4.63,0,0
+-7.73,-0.05,0.03,15.4,1.03,0.47,0.31,-7.51,-0.03,14,1.47,0,0
+-4.49,-0.03,0.12,36.7,4.02,0.3,0.09,-4.34,-0.02,14,4.24,0,0
+-4.4,-0.13,0.07,20.7,4.38,0.39,0.21,-4.4,-0.06,8,4.89,0,0
+-3.53,-0.1,0.05,10.6,5.2,0.87,0.32,-3.53,-0.06,14,5.94,0,0
+-5.03,-0.1,0.08,14.5,3.73,0.63,0.13,-5.03,-0.06,14,4.47,0,0
+-3.44,0,0.02,14.3,4.45,0.35,0.34,-3.41,0,14,4.49,0,0
+-3.3,-0.08,0.01,6.9,5.36,0.64,0.28,-3.3,-0.05,14,5.95,0,0
+-2.72,-0.13,0.02,7.3,6,0.52,0.13,-2.72,-0.07,10,6.63,0,0
+-6.73,0,0.02,12.7,1.36,0.34,0.37,-6.73,0,14,1.37,0,0
+-3.49,-0.02,0.06,24.4,4.78,0.33,0.43,-3.39,-0.01,14,4.92,0,0
+-6.39,0,0.02,6.6,1.71,0.13,0.2,-6.39,0,14,1.72,0,0
+-1.27,0.07,0.04,15.2,5.62,0.43,0.29,-1.74,0.04,14,5.24,0,0
+-6.14,0,0.06,17.3,1.96,0.32,0.29,-6.13,0,14,1.99,0,0
+-4.05,-0.11,0.09,19,4.74,0.05,0,-3.68,-0.02,2,4.8,1,0
+-3.67,-0.01,0.02,3.8,4.54,0.4,0.35,-3.6,-0.01,14,4.64,0,0
+-5.73,-0.01,0.06,20.1,2.57,0.22,0.23,-5.66,-0.01,14,2.68,0,0
+-5.97,0.01,0.02,3.7,2.03,0.32,0.3,-6.01,0,14,2,0,0
+-3.32,0.06,0.06,14,3.74,0.43,0.28,-3.84,0.03,9,3.52,0,0
+-2.21,0,0.03,6,5.85,0.23,0.23,-2.2,0,14,5.87,0,0
+-7.25,-0.02,0.02,4.5,1.14,0.29,0.38,-7.15,-0.01,14,1.31,0,0
+-3.38,-0.12,0.03,30.1,5.37,0.61,0.14,-3.38,-0.07,11,6.05,0,0
+-3.19,-0.01,0.04,19.4,4.92,0.26,0.24,-3.16,0,14,4.97,0,0
+-5.78,-0.1,0.04,11,3,0.65,0.36,-5.78,-0.07,14,3.79,0,0
+-5.31,-0.06,0.13,13.5,3.46,0.58,0.38,-5.2,-0.04,14,3.94,0,0
+-5.04,-0.11,0.02,4.3,3.74,0.9,0.33,-5.04,-0.07,14,4.57,0,0
+-4.32,-0.12,0.07,22.3,4.45,0.7,0.06,-4.32,-0.07,11,5.13,0,0
+-2.13,0,0.05,13.5,5.78,2.23,2.21,-2.14,0,14,6.36,0,0
+-2.07,-0.02,0.06,34,6.11,0.25,0.29,-1.98,-0.01,14,6.23,0,0
+-1.95,-0.09,0.03,18.9,6.82,0.03,0.08,-1.62,-0.02,3,6.91,1,0
+-4.31,-0.1,0.01,4.6,4.37,0.97,0.44,-4.31,-0.06,14,5.11,0,0
+-4.84,-0.01,0.08,21.5,3.31,0.29,0.32,-4.8,0,14,3.37,0,0
+-5.28,-0.01,0.1,22.4,2.91,0.2,0.22,-5.24,-0.01,14,2.98,0,0
+-6.69,-0.02,0.05,12.9,1.69,0.25,0.15,-6.6,-0.01,14,1.84,0,0
+-3.08,0,0.04,6.9,4.93,3.37,3.41,-3.09,0,10,6.64,0,0
+-2.26,0.09,0.07,11.5,4.17,0.3,0.18,-3.29,0.04,6,3.97,1,0
+-4.86,-0.14,0.08,14.2,3.89,1,0.17,-4.86,-0.09,14,4.94,0,0
+-6.6,0,0.04,15.1,1.54,0.15,0.21,-6.59,0,14,1.57,0,0
+-5.97,-0.02,0.06,22,2.35,0.46,0.35,-5.89,-0.01,14,2.47,0,0
+-0.96,0.1,0.05,23.6,5.25,0.66,0.25,-1.72,0.06,14,4.69,0,0
+-3.68,-0.08,0.07,23.6,5.07,0.85,0.26,-3.68,-0.05,14,5.64,0,0
+-6.36,-0.02,0.03,14.9,2.01,0.31,0.25,-6.26,-0.01,14,2.16,0,0
+-5.04,0,0.04,15,3.02,0.57,0.57,-5.03,0,14,3.05,0,0
+-4.44,-0.01,0.02,7.2,3.84,0.36,0.33,-4.36,-0.01,14,3.97,0,0
+0.78,0.14,0.05,10.1,5.89,3.27,2.53,-0.41,0.09,14,6.04,0,0
+-1.86,0.01,0.07,10.4,5.94,0.23,0.25,-1.95,0.01,14,5.86,0,0
+-4.86,-0.01,0.05,11.9,3.32,0.15,0.21,-4.82,0,14,3.38,0,0
+-5.58,0,0.07,20.2,2.48,0.07,0.14,-5.58,0,14,2.5,0,0
+-3.47,-0.6,0.03,7.4,5.32,0.26,0,-3.47,-0.12,2,5.66,1,0
+-4.68,-0.02,0.05,9,3.65,0.37,0.34,-4.59,-0.01,14,3.78,0,0
+-3.93,-0.01,0.02,11.7,4.3,0.13,0.17,-3.87,0,6,4.33,1,0
+5.95,0.31,0.06,16.3,7.08,0.27,0.24,0.95,0.1,4,6.68,1,0
+-0.81,0.01,0.09,16.2,7.12,0,0,-0.94,0,2,7.11,1,0
+-3.9,-0.04,0.04,13.4,4.78,0.39,0.39,-3.69,-0.03,14,5.1,0,0
+-1.84,0,0.17,17.2,6.26,0,0,-1.84,0,1,6.26,1,0
+-2.43,0.02,0.09,18.7,5.4,0.33,0.27,-2.52,0.01,14,5.31,0,0
+-4.62,0.01,0.06,10.8,3.24,0.33,0.29,-4.69,0.01,14,3.18,0,0
+-1.86,0.06,0.07,16.8,5.05,2.31,1.82,-2.31,0.04,14,5.12,0,0
+-3.1,-0.02,0.03,8.7,5.18,0.14,0.34,-2.99,-0.01,14,5.34,0,0
+-1.62,0.04,0.03,14,5.86,0.43,0.36,-1.87,0.02,12,5.69,0,0
+-2.37,0.05,0.04,13.9,4.85,0.35,0.27,-3.03,0.01,3,4.82,1,0
+-4.88,-0.05,0.1,19.9,3.85,0.49,0.21,-4.66,-0.03,14,4.2,0,0
+-4.51,-0.06,0.01,6.5,4.24,0.45,0.2,-4.36,-0.04,14,4.67,0,0
+-2.88,-0.08,0.06,16.1,5.88,0.35,0.42,-2.77,-0.04,8,6.2,0,0
+-4.9,-0.07,0.06,28.3,3.87,0.63,0.14,-4.82,-0.04,14,4.36,0,0
+-3.11,-0.06,0.08,14.9,5.5,0.42,0.2,-2.99,-0.04,14,5.96,0,0
+-2.34,0.03,0.04,6.8,5.18,0.25,0.23,-2.62,0.02,9,5.05,0,0
+-2.41,0.07,0.07,18.4,4.47,0.38,0.27,-2.89,0.04,14,4.07,0,0
+-3.02,-0.07,0.04,15.6,5.64,0.45,0.14,-2.96,-0.05,14,6.14,0,0
+-2.59,-0.07,0.01,2.3,6.15,0.18,0.13,-2.45,-0.04,9,6.46,0,0
+-6.8,0,0.1,23.9,1.26,0.41,0.3,-6.82,0,14,1.25,0,0
+-4.99,-0.08,0.02,7,3.76,0.69,0.36,-4.96,-0.05,14,4.31,0,0
+-1.92,0.07,0.05,11.3,4.86,2.78,2.4,-2.43,0.05,14,5.34,0,0
+-2.08,-0.19,0.09,13,6.69,0.23,0.01,-2.08,-0.05,3,6.89,1,1
+-3.9,-0.05,0.06,15.4,4.83,0.32,0.17,-3.65,-0.03,11,5.08,0,0
+-3.73,-0.07,0.03,11,4.93,0.5,0.21,-3.67,-0.04,14,5.44,0,0
+-4.08,-0.06,0.02,2,4.65,0.56,0.18,-3.96,-0.04,14,5.11,0,0
+-5.5,0,0.03,14.3,2.56,0.25,0.27,-5.52,0,14,2.56,0,0
+-4.41,0,0.02,9.4,3.6,0.36,0.31,-4.41,0,14,3.61,0,0
+-2.83,-0.02,0.08,23.7,5.43,0.58,0.43,-2.74,-0.01,14,5.57,0,0
+-4.18,-0.19,0.06,15.9,4.61,0.57,0.07,-4.18,-0.08,6,5.13,1,0
+-1.7,0,0.08,28.5,6.38,0.45,0.36,-1.69,0,7,6.4,1,0
+-3.16,-0.16,0.05,22.7,5.62,0.3,0.05,-3.08,-0.04,3,5.79,1,0
+-4.65,0,0.03,9.1,3.31,0.32,0.3,-4.68,0,14,3.31,0,0
+-4.18,-0.07,0.02,10.8,4.56,0.43,0.15,-4.12,-0.05,14,5.07,0,0
+-1.8,0.04,0.12,20.7,5.51,1.73,1.52,-2.09,0.03,14,5.53,0,0
+-2.6,-0.01,0.03,7.7,5.43,0.39,0.31,-2.57,0,14,5.49,0,0
+-5.68,0.01,0.11,30.4,2.22,0.18,0.27,-5.75,0.01,14,2.16,0,0
+-4.74,0,0.1,30.3,3.3,0.26,0.23,-4.74,0,14,3.3,0,0
+-2.25,0.01,0.03,4,5.53,0.16,0.15,-2.31,0.01,14,5.48,0,0
+-0.62,0,0.03,13.4,7.47,0,0,-0.62,0,1,7.47,1,0
+-5.44,-0.06,0.06,35.5,3.33,0.59,0.18,-5.32,-0.04,14,3.8,0,0
+-4.84,-0.1,0.14,22,3.94,0.54,0.26,-4.84,-0.06,14,4.65,0,0
+-4.53,-0.01,0.03,6.7,3.71,1.65,1.7,-4.46,-0.01,14,4.06,0,0
+-3.67,0,0.05,12.6,4.26,0.54,0.52,-3.64,0,14,4.32,0,0
+-3.31,0.05,0.08,19.5,3.93,0.51,0.28,-3.65,0.03,14,3.64,0,0
+-1.03,0.03,0.05,19,6.57,0.09,0.12,-1.26,0.01,8,6.48,0,0
+-6.71,0,0.04,13.6,1.46,0.47,0.34,-6.69,0,14,1.52,0,0
+-0.87,0.08,0.14,18.3,5.71,0.39,0.22,-1.47,0.05,14,5.24,0,0
+-1.49,-0.14,0.03,4.3,7.25,0.29,0.11,-1.36,-0.04,3,7.41,1,0
+-2.8,-0.03,0.02,10.4,5.63,0.6,0.41,-2.65,-0.02,14,5.85,0,0
+-2.02,0.02,0.03,7.7,5.69,0.34,0.32,-2.15,0.01,14,5.59,0,0
+-1.38,-0.08,0.02,4.4,7.17,0.36,0.23,-1.32,-0.04,11,7.58,0,0
+-2.24,0.04,0.07,14.2,5.05,2.06,1.85,-2.48,0.02,14,5.35,0,0
+-1.68,0.04,0.05,16,5.61,2.65,2.42,-1.92,0.02,14,6.15,0,0
+-2.35,0,0.04,18.2,5.56,3.38,3.35,-2.35,0,14,6.66,0,0
+-4.36,-0.13,0.03,9,4.43,0.51,0.25,-4.36,-0.07,8,4.95,0,0
+-0.52,0.04,0.02,3.5,6.69,1.98,1.87,-0.77,0.02,14,6.96,0,0
+-4.63,0,0.04,19.8,3.49,0.35,0.32,-4.61,0,14,3.52,0,0
+-3.27,-0.1,0.04,14.1,5.41,0.65,0.25,-3.27,-0.07,14,6.19,0,0
+-2.96,-0.01,0.02,6.9,5.15,0.21,0.24,-2.93,0,14,5.19,0,0
+-2.27,0.01,0.04,5.1,5.66,0.5,0.5,-2.31,0,14,5.64,0,0
+-4.24,-0.01,0.07,18,3.92,0.37,0.33,-4.17,-0.01,14,4.01,0,0
+-2.01,-0.11,0.01,4.7,6.56,0.64,0.23,-2.01,-0.07,13,7.34,0,0
+-2.24,0.06,0.04,9.2,4.88,0.26,0.2,-2.68,0.03,11,4.62,0,0
+-2.12,-0.05,0.03,8.2,6.61,0.09,0.05,-1.67,-0.01,3,6.66,1,0
+-5.08,-0.03,0.03,4.1,3.45,0.24,0.28,-4.91,-0.02,14,3.7,0,0
+-1.02,0.11,0.05,13.3,5.05,0.73,0.21,-1.84,0.07,14,4.46,0,0
+-3.41,-0.24,0.04,14,5.37,0.42,0.15,-3.41,-0.08,4,5.78,1,0
+-3.62,-0.08,0.04,16.8,5.04,0.5,0.21,-3.6,-0.05,14,5.59,0,0
+-4.11,-0.1,0.05,23.6,4.67,0.37,0.12,-4.11,-0.05,9,5.09,0,0
+3.85,0.32,0.05,16.4,5.01,0.01,0.2,-1.49,0.09,3,4.73,1,0
+-3.67,0.04,0.04,11,3.73,0.34,0.33,-3.94,0.03,14,3.49,0,0
+-2.03,0.05,0.04,12.2,5.04,1.19,1.26,-2.4,0.03,14,4.93,0,0
+-2.04,0.01,0.07,26.2,5.67,0.29,0.32,-2.11,0.01,14,5.62,0,0
+-2.31,-0.01,0.04,13.6,5.93,0.3,0.27,-2.21,0,4,5.96,1,0
+-6.14,-0.01,0.02,3.9,2.08,0.15,0.19,-6.1,0,14,2.14,0,0
+-5.23,-0.02,0.06,15.9,3.1,0.15,0.22,-5.14,-0.01,14,3.24,0,0
+-2.2,0.01,0.02,7,5.62,0.19,0.22,-2.28,0.01,14,5.55,0,0
+-2.78,0.01,0.03,6.6,5.17,0.32,0.26,-2.83,0,14,5.14,0,0
+-0.88,0,0.02,5.1,7.22,0,0,-0.88,0,1,7.22,1,0
+-5.25,-0.08,0.08,17.9,3.52,0.72,0.3,-5.25,-0.05,14,4.11,0,0
+-3.87,-0.35,0.03,8,4.92,0.16,0,-3.87,-0.07,2,5.11,1,0
+-5.63,0,0.05,18.1,2.49,0.33,0.31,-5.61,0,14,2.53,0,0
+-4.88,-0.01,0.11,35.1,3.32,0.53,0.41,-4.81,-0.01,14,3.43,0,0
+-1.13,-0.05,0.04,11.4,7.6,0.11,0.09,-0.66,-0.01,3,7.66,1,0
+-3.66,-0.02,0.01,3.2,4.71,0.38,0.44,-3.54,-0.02,14,4.89,0,0
+-3.47,-0.01,0.07,14.8,4.68,0.51,0.52,-3.42,-0.01,14,4.77,0,0
+-4.31,-0.09,0.02,5.8,4.44,0.59,0.16,-4.31,-0.06,14,5.13,0,0
+-0.5,0.13,0.05,22.1,5.1,0.03,0.11,-2.43,0.03,3,4.98,1,0
+-2.6,0.03,0.02,8.2,4.97,3.34,3.34,-2.77,0.02,14,6.27,0,0
+-6.62,0,0.02,5.2,1.51,0.24,0.24,-6.61,0,14,1.54,0,0
+-5.09,-0.04,0.04,9.2,3.54,0.45,0.3,-4.9,-0.02,14,3.82,0,0
+-0.09,0.11,0.04,6.1,5.91,0.96,0.34,-0.93,0.07,14,5.32,0,0
+-2.16,0,0.03,17,5.91,0.07,0.13,-2.16,0,9,5.92,0,0
+-2.86,-0.02,0.07,10.1,5.36,0.24,0.25,-2.75,-0.01,14,5.51,0,0
+-5.68,0,0.02,3.8,2.34,0.37,0.34,-5.7,0,14,2.33,0,0
+-2.65,0.03,0.07,16.9,4.86,0.41,0.31,-2.87,0.02,14,4.67,0,0
+-3.44,0.01,0.04,13.5,4.43,3,3.05,-3.49,0.01,14,5.6,0,0
+-6.2,0.01,0.03,14.4,1.81,0.36,0.34,-6.23,0,14,1.79,0,0
+-2.47,-0.12,0.02,9.3,6.12,0.81,0.21,-2.47,-0.08,14,7.05,0,0
+-3.18,-0.02,0.02,9,5.1,0.32,0.28,-3.08,-0.01,14,5.24,0,0
+-4.84,-0.03,0.07,22.7,3.68,0.26,0.25,-4.7,-0.02,14,3.89,0,0
+5.87,0.43,0.03,6.9,7.02,0.19,0,-0.41,0.09,2,6.82,1,0
+-6.75,-0.03,0.13,18.3,1.78,0.29,0.25,-6.6,-0.02,14,2.02,0,0
+-1.19,0.09,0.14,39.6,5.14,0.73,0.38,-1.9,0.06,14,4.62,0,0
+-2.61,-0.01,0.07,15.7,5.65,0.56,0.51,-2.53,-0.01,14,5.77,0,0
+-3.37,-0.21,0.06,18.4,5.41,0.25,0.1,-3.37,-0.07,4,5.76,1,0
+-4.26,0,0.01,3.7,3.8,0.25,0.26,-4.24,0,14,3.84,0,0
+-5.25,0,0.07,9.1,2.83,0.29,0.29,-5.24,0,14,2.85,0,0
+-3.23,0,0.03,15.2,4.88,0,0,-3.23,0,1,4.88,1,0
+-1.08,0.03,0.04,8.1,6.43,0.39,0.44,-1.26,0.02,14,6.26,0,0
+-6.04,0.01,0.08,15.1,1.81,0.13,0.22,-6.13,0.01,14,1.72,0,0
+-5.88,-0.01,0.02,3.9,2.31,0.22,0.24,-5.85,-0.01,14,2.36,0,0
+-2.4,-0.02,0.03,4.7,5.82,0.32,0.26,-2.32,-0.01,14,5.95,0,0
+-2.26,-0.05,0.09,31.6,6.5,0.02,0,-1.74,-0.01,2,6.53,1,0
+3.49,0.21,0.09,35,7.07,0.1,0,-0.31,0.04,2,6.97,1,0
+-1.11,-0.18,0.04,10.9,7.61,0.29,0.31,-1.1,-0.05,3,7.82,1,0
+-2.88,0.07,0.06,25,4,0.41,0.17,-3.36,0.04,14,3.59,0,0
+-5.44,-0.02,0.05,13.8,2.97,0.27,0.27,-5.32,-0.01,14,3.15,0,0
+-0.27,0.13,0.02,8.1,5.17,3.62,2.95,-1.31,0.08,14,5.81,0,0
+-2.69,0,0.03,13.1,5.23,0.22,0.26,-2.71,0,14,5.23,0,0
+-1.53,0.06,0.06,16.9,5.35,0.42,0.29,-1.9,0.04,14,5.03,0,0
+-3.48,-0.01,0.02,3.8,4.7,0.45,0.41,-3.43,-0.01,14,4.78,0,0
+-3.43,0.02,0.05,7.6,4.22,0.46,0.44,-3.53,0.01,14,4.13,0,0
+-1.88,0.05,0.03,19.2,5.22,2.29,1.95,-2.25,0.03,14,5.53,0,0
+-2.5,0.03,0.02,4.2,5.15,0.39,0.36,-2.71,0.01,10,5.05,0,0
+-4.17,0,0.02,2.5,3.87,0.62,0.56,-4.2,0,10,3.88,0,0
+-0.49,0.06,0.04,32.4,6.38,0.39,0.2,-0.94,0.04,14,6,0,0
+-4.01,0.02,0.16,19.6,3.73,0.22,0.21,-4.2,0.01,8,3.67,0,0
+-2.9,-0.11,0.08,15.9,5.88,0.51,0.2,-2.79,-0.04,5,6.12,1,0
+-4.4,0,0.07,5.8,3.71,0.35,0.34,-4.37,0,14,3.76,0,0
+1.16,0.11,0.1,12.9,6.98,1.04,0.33,0.27,0.07,14,6.38,0,1
+-1.92,-0.11,0.05,13.6,6.8,0.37,0.07,-1.87,-0.05,6,7.09,1,0
+-2.63,-0.02,0.05,18.3,5.6,0.49,0.35,-2.52,-0.01,14,5.77,0,0
+-2.42,-0.02,0.02,4.4,5.74,0.38,0.31,-2.33,-0.01,14,5.86,0,0
+-3.75,-0.01,0.03,8.9,4.54,0.32,0.44,-3.67,-0.01,14,4.66,0,0
+-3.74,0,0.02,4.6,4.36,0.35,0.36,-3.73,0,14,4.4,0,0
+-0.14,0.05,0.03,8.9,6.84,0.45,0.28,-0.5,0.03,14,6.54,0,0
+-2.03,-0.08,0.16,17.9,6.49,0.42,0.19,-2.03,-0.05,14,7.06,0,0
+-2.44,0.04,0.02,18.9,4.94,2.89,3.01,-2.7,0.03,14,6.02,0,0
+-2.18,0,0.11,14.8,5.92,0,0,-2.18,0,1,5.92,1,0
+-5.38,-0.01,0.03,3.5,2.9,0.26,0.21,-5.32,-0.01,14,2.99,0,0
+-5.98,-0.03,0.03,22.9,2.48,0.32,0.2,-5.85,-0.02,14,2.68,0,0
+-0.2,0.1,0.06,11.4,5.89,2.38,1.67,-0.99,0.06,14,5.77,0,0
+-6.55,-0.03,0.03,16.2,2,0.21,0.2,-6.39,-0.02,14,2.25,0,0
+-5.93,-0.01,0.06,9.9,2.29,0.29,0.39,-5.88,-0.01,14,2.38,0,0
+-6.34,-0.03,0.15,26.8,2.22,0.43,0.26,-6.19,-0.02,14,2.47,0,0
+-3.28,-0.09,0.07,23.2,5.46,0.66,0.51,-3.28,-0.05,14,6.09,0,0
+-6.55,-0.01,0.04,13.4,1.65,0.51,0.47,-6.52,0,14,1.72,0,0
+-2.59,-0.1,0.06,12.7,6.17,0.24,0.11,-2.53,-0.04,6,6.45,1,0
+-5.34,-0.02,0.12,24.7,3.07,0.31,0.28,-5.22,-0.01,14,3.25,0,0
+0.05,0.12,0.05,31.8,5.87,0.72,0.31,-0.96,0.07,12,5.33,0,0
+-5.12,-0.01,0.08,19.8,3.08,0.45,0.4,-5.07,0,14,3.16,0,0
+-3.85,0,0.01,6.6,4.26,0,0,-3.85,0,1,4.26,1,0
+-4.84,0,0.07,22.8,3.27,0.34,0.32,-4.83,0,14,3.31,0,0
+-3.04,-0.01,0.06,9.8,5.03,3.16,3.24,-3.01,0,14,6.41,0,0
+-0.88,0.06,0.02,7.4,6.15,0.32,0.22,-1.28,0.04,14,5.8,0,0
+-2.62,0.03,0.1,13.9,4.92,3.14,3.1,-2.8,0.02,14,5.95,0,0
+-3.69,-0.01,0.01,3.3,4.56,0.41,0.36,-3.62,-0.01,14,4.65,0,0
+-3.2,0,0.05,33.4,4.83,0.37,0.35,-3.21,0,14,4.85,0,0
+-6.22,0.02,0.01,3.4,1.6,0.34,0.25,-6.33,0.01,14,1.47,0,0
+-1.57,0.11,0.03,12.7,4.51,0.24,0.2,-3,0.04,4,4.37,1,0
+-6.15,-0.02,0.08,9.2,2.21,0.31,0.17,-6.06,-0.01,14,2.35,0,0
+-5.58,-0.12,0.05,13.8,3.2,1.07,0.31,-5.58,-0.08,14,4.13,0,0
+-4.17,0.01,0.02,6.5,3.71,3.68,3.64,-4.24,0.01,14,5,0,0
+-0.65,0.02,0.04,6.9,7.1,0.21,0.25,-0.78,0.01,8,7.06,0,0
+-1.76,0,0.06,12.5,6.34,0,0,-1.76,0,1,6.34,1,0
+-4.05,-0.02,0.07,13.5,4.29,0.08,0.28,-3.93,-0.01,14,4.46,0,0
+-4.47,0,0.08,12.1,3.65,0.24,0.23,-4.44,0,14,3.69,0,0
+-4.45,-0.06,0.05,13.9,4.31,0.5,0.27,-4.34,-0.04,14,4.78,0,0
+-2.7,-0.02,0.08,19,5.6,0.31,0.23,-2.58,-0.01,14,5.77,0,0
+-4.6,-0.01,0.02,7.3,3.72,0.31,0.31,-4.52,-0.01,14,3.84,0,0
+0.6,0.11,0.04,11.1,6.51,0.15,0.17,-1.08,0.03,3,6.41,1,0
+-4.44,0.01,0.03,9.8,3.44,0.22,0.24,-4.51,0.01,14,3.37,0,0
+-2.08,0.01,0.04,19.8,5.75,0.42,0.32,-2.16,0.01,14,5.69,0,0
+-2.97,0,0.03,11.2,5.07,0.32,0.31,-2.98,0,14,5.08,0,0
+2.73,0.26,0.05,9.3,5,0.12,0,-2.21,0.05,2,4.88,1,0
+-5.96,-0.09,0.19,26.7,2.81,0.71,0.18,-5.96,-0.06,14,3.5,0,0
+-3.18,0,0.1,11.7,4.95,0.31,0.36,-3.15,0,14,5,0,0
+-1.32,0.11,0.04,26,4.55,0.9,0.33,-2.23,0.07,14,3.92,0,0
+-2.15,-0.02,0.09,15.1,6.06,0.33,0.28,-2.05,-0.01,14,6.2,0,0
+-3.41,-0.17,0.01,2.7,5.38,0.18,0,-3.37,-0.05,3,5.56,1,0
+-4.63,-0.04,0.03,16.5,3.93,3.14,3.45,-4.46,-0.02,14,5.56,0,0
+-2.4,-0.02,0.03,9.5,5.79,0.37,0.43,-2.29,-0.01,14,5.95,0,0
+-4.39,0,0.03,11.2,3.63,2.72,2.75,-4.4,0,14,4.67,0,0
+-3.76,-0.04,0.15,17.7,4.63,0.44,0.34,-3.58,-0.02,14,4.89,0,0
+-4.32,-0.28,0.03,5.3,4.48,0.13,0,-4.32,-0.06,2,4.63,1,0
+-3.15,0,0.05,10.8,4.96,0,0,-3.15,0,1,4.96,1,0
+-3.02,0.06,0.08,17.9,4.05,0.66,0.21,-3.43,0.04,14,3.7,0,0
+-1.73,0.1,0.05,15.5,4.58,0.62,0.22,-2.45,0.06,14,4.03,0,0
+-1.67,0.04,0.02,6.5,5.81,0.32,0.27,-2.01,0.02,7,5.72,1,0
+-6.07,-0.02,0.07,22,2.37,0.43,0.28,-5.95,-0.01,14,2.55,0,0
+-1.41,-0.09,0.09,19.3,7.13,0.62,0.27,-1.41,-0.05,11,7.64,0,0
+-2.41,0.09,0.07,28.3,4.1,0.64,0.32,-3.05,0.05,14,3.61,0,0
+-1.66,0.11,0.01,3.6,4.39,0.61,0.11,-2.49,0.07,14,3.78,0,0
+-3.97,-0.01,0.09,16.1,4.16,0.46,0.46,-3.94,0,14,4.24,0,0
+-4.24,-0.13,0.03,4.6,4.55,0.19,0.13,-4.23,-0.05,5,4.84,1,0
+-3.29,0,0.02,4.2,4.67,3.04,3.06,-3.29,0,14,5.79,0,0
+-5.16,-0.13,0.02,3.1,3.64,0.25,0.08,-4.96,-0.03,3,3.78,1,0
+-2.8,-0.08,0.04,20.9,5.76,0.69,0.17,-2.8,-0.05,14,6.35,0,0
+-0.7,0.01,0.03,8.2,7.02,0.28,0.35,-0.77,0.01,14,6.96,0,0
+-2.88,0,0.04,7.6,5.15,0.36,0.34,-2.86,0,14,5.18,0,0
+-4.46,-0.02,0.06,20,3.96,0.42,0.25,-4.34,-0.02,14,4.13,0,0
+-4.52,-0.01,0.1,14.2,3.68,0.23,0.26,-4.45,-0.01,14,3.79,0,0
+3.52,0.25,0.06,5.1,5.98,0.12,0,-1.25,0.05,2,5.86,1,0
+-3.16,0,0.11,25.5,4.96,0.38,0.41,-3.15,0,14,4.98,0,0
+-4.74,0.01,0.03,7.2,3.15,0.49,0.39,-4.78,0,14,3.13,0,0
+-0.05,0.1,0.06,10,6.06,0.86,0.29,-0.84,0.07,14,5.5,0,0
+-3.38,-0.05,0.1,12.9,5.34,0.13,0.07,-3.02,-0.02,5,5.44,1,0
+-3.23,0.05,0.04,16.5,4.07,0.46,0.25,-3.63,0.02,9,3.89,0,0
+-1.95,0.02,0.03,15.8,5.83,0.23,0.17,-2.08,0.01,11,5.76,0,0
+-2.18,0.03,0.06,20.6,5.33,0.37,0.27,-2.39,0.02,14,5.13,0,0
+-2.73,0,0.08,10.3,5.2,0.34,0.33,-2.75,0,14,5.19,0,0
+-4.08,-0.05,0.04,17.4,4.69,0.37,0.22,-3.87,-0.03,14,5.05,0,0
+-1.24,-0.05,0.03,17.8,7.46,0.08,0.11,-0.81,-0.02,4,7.55,1,0
+-3.45,-0.04,0.02,5.5,4.99,0.43,0.36,-3.27,-0.02,14,5.26,0,0
+-5.78,-0.06,0.04,12.7,3,0.47,0.25,-5.63,-0.04,14,3.44,0,0
+-2.52,-0.06,0.02,1.8,5.99,0.68,0.33,-2.39,-0.04,14,6.44,0,0
+-4.13,-0.01,0.07,13.8,4.16,0.61,0.52,-4.06,-0.01,14,4.28,0,0
+-4.69,-0.01,0.02,2.3,3.4,0.24,0.21,-4.66,0,14,3.44,0,0
+-5.3,-0.01,0.02,11.1,2.88,0.25,0.27,-5.26,0,14,2.93,0,0
+-0.56,0.12,0.02,14.1,5.26,0.88,0.17,-1.48,0.07,14,4.62,0,0
+-1.09,0.1,0.08,30.5,5.2,0.95,0.39,-1.81,0.06,14,4.68,0,0
+-3.8,-0.01,0.07,13.5,4.42,3.32,3.46,-3.74,-0.01,14,5.94,0,0
+-4.17,0,0.08,15.8,3.92,0.36,0.33,-4.16,0,14,3.96,0,0
+-2.24,0,0.04,14.4,5.58,0.53,0.47,-2.24,0,14,5.61,0,0
+-3.12,-0.01,0.03,4.6,4.95,0.31,0.3,-3.08,-0.01,14,5.03,0,0
+3.87,0.25,0.1,23.1,6.35,0.12,0,-0.88,0.05,2,6.23,1,0
+-1.35,0.03,0.05,13.3,6.2,0.44,0.27,-1.51,0.02,14,6.04,0,0
+-1.47,-0.13,0.11,13.8,7.1,0.93,0.23,-1.47,-0.07,9,7.71,0,0
+4.67,0.33,0.11,12,5.83,0.15,0,-1.11,0.07,2,5.68,1,0
+-4.67,-0.09,0.06,17,4.11,0.62,0.2,-4.67,-0.06,14,4.75,0,0
+3.45,0.23,0.05,21.1,6.56,0.25,0.22,-0.15,0.08,4,6.27,1,1
+-1.09,0.11,0.04,14.4,4.89,2.73,2.29,-1.93,0.07,14,5.15,0,0
+-5.05,-0.02,0.07,16.2,3.33,0.23,0.23,-4.95,-0.01,14,3.48,0,0
+0.28,0.06,0.01,7.7,7.2,0.69,0.4,-0.12,0.04,14,6.86,0,0
+0.18,0.06,0.11,17.8,7.11,0.37,0.18,-0.2,0.04,14,6.78,0,0
+-3.2,-0.08,0.05,13.3,5.5,0.54,0.27,-3.18,-0.05,14,6.05,0,0
+-0.64,0.1,0.1,11,5.45,0.81,0.23,-1.49,0.06,13,4.9,0,0
+-5.39,-0.03,0.04,12.9,3.05,0.24,0.28,-5.26,-0.02,14,3.24,0,0
+-0.99,-0.07,0.08,10.2,7.57,0.48,0.16,-0.83,-0.04,8,7.85,0,0
+-6.89,-0.03,0.02,4.2,1.6,0.36,0.27,-6.76,-0.02,14,1.82,0,0
+-2.49,0,0.05,13.9,5.5,0.2,0.23,-2.48,0,14,5.53,0,0
+-3.86,-0.04,0.03,10.4,4.79,0.38,0.31,-3.66,-0.03,14,5.1,0,0
+-4.95,-0.1,0.09,25.5,3.82,0.56,0.23,-4.95,-0.06,14,4.56,0,0
+-4.08,-0.01,0.06,14.5,4.08,0.34,0.35,-4.05,0,14,4.14,0,0
+-2.71,-0.03,0.02,10.5,5.6,0.3,0.12,-2.58,-0.02,14,5.78,0,0
+-3.33,-0.1,0.06,22.7,5.32,0.37,0.24,-3.33,-0.06,14,6.06,0,0
+-4.61,-0.05,0.03,10.8,4.05,0.2,0.36,-4.39,-0.03,14,4.39,0,0
+-2.06,0.05,0.02,8.1,5.1,0.37,0.46,-2.42,0.03,14,4.8,0,0
+-2.33,-0.13,0.04,5.3,6.35,0.63,0.4,-2.33,-0.07,10,6.99,0,0
+-3.41,-0.06,0.03,8.9,5.28,0.27,0.24,-3.25,-0.04,14,5.69,0,0
+-3.7,-0.2,0.03,6.6,5.08,0.4,0.23,-3.7,-0.06,3,5.35,1,0
+-3.82,0,0.05,16.9,4.27,0.31,0.31,-3.82,0,14,4.29,0,0
+-2.8,-0.12,0.03,6,5.97,0.22,0.19,-2.69,-0.04,4,6.18,1,0
+-4.93,-0.02,0.01,4.1,3.41,0.55,0.51,-4.84,-0.01,14,3.54,0,0
+-5.74,-0.01,0.1,25.7,2.56,0.42,0.28,-5.67,-0.01,14,2.68,0,0
+-5.2,0,0.06,6.9,2.89,0.22,0.25,-5.17,0,14,2.93,0,0
+-2.25,-0.1,0.07,19.7,6.33,0.58,0.21,-2.25,-0.06,14,7.05,0,0
+-4.04,-0.01,0.12,33.5,4.2,0.45,0.43,-3.99,-0.01,14,4.29,0,0
+-2.74,-0.01,0.06,12.3,5.2,0.25,0.21,-2.71,0,14,5.24,0,0
+-1.45,-0.01,0.07,12.4,6.58,0.31,0.29,-1.4,-0.01,14,6.66,0,1
+-5.41,-0.05,0.03,6.4,3.36,0.46,0.26,-5.19,-0.03,14,3.73,0,0
+-5.09,0,0.09,13.9,3,0.17,0.21,-5.07,0,14,3.03,0,0
+-2.54,-0.01,0.12,13.9,5.57,0.37,0.35,-2.5,-0.01,14,5.65,0,0
+-4.78,-0.02,0.03,6.4,3.52,0.38,0.46,-4.69,-0.01,14,3.66,0,0
+-3.23,-0.12,0.04,7.8,5.52,0.57,0.11,-3.23,-0.07,10,6.12,0,0
+-3.83,-0.01,0.03,4.9,4.34,0.32,0.3,-3.76,-0.01,14,4.45,0,0
+-2.92,-0.13,0.03,20.2,5.79,0.88,0.19,-2.92,-0.08,12,6.61,0,0
+-5.13,-0.01,0.06,27.5,3.08,0.29,0.26,-5.09,0,14,3.14,0,0
+-2.47,-0.02,0.03,6.6,5.81,0.59,0.64,-2.39,-0.01,14,5.96,0,0
+-2.98,0,0.05,19.9,5.03,0.33,0.28,-2.97,0,14,5.06,0,0
+-1.33,0.04,0.04,11.6,5.86,3.32,3.22,-1.62,0.03,14,6.91,0,0
+-2.83,-0.08,0.03,6.5,5.9,0.4,0.22,-2.77,-0.04,11,6.32,0,0
+-3.43,-0.03,0.02,4.1,5.08,0.27,0.19,-3.28,-0.02,14,5.3,0,0
+-1.78,0.04,0.03,6.4,5.54,0.37,0.52,-2.07,0.03,14,5.29,0,0
+-2.65,0.04,0.15,28.7,4.71,2.03,1.91,-2.93,0.03,14,4.98,0,0
+-7.26,-0.02,0.03,6.7,1.19,0.47,0.36,-7.14,-0.02,14,1.42,0,0
+-0.65,0.02,0.04,14.5,6.85,0.28,0.24,-0.78,0.01,14,6.72,0,0
+-0.34,0.05,0.08,12.3,6.72,0.58,0.3,-0.69,0.03,14,6.42,0,0
+-6.46,-0.02,0.04,8.9,1.95,0.29,0.29,-6.35,-0.01,14,2.12,0,0
+-4.19,-0.02,0.03,6.9,4.04,0.34,0.37,-4.11,-0.01,14,4.17,0,0
+-6.43,0.02,0.04,5.2,1.4,0.18,0.37,-6.53,0.01,14,1.29,0,0
+-3.49,-0.05,0.01,8.9,5.21,0.6,0.32,-3.29,-0.03,14,5.6,0,0
+-2.11,0.1,0.07,12.3,4.16,0.46,0.34,-2.85,0.06,14,3.6,0,0
+0.43,0.18,0.03,12.6,4.86,0.15,0.12,-2.22,0.06,4,4.62,1,0
+-3.85,0,0.04,26.9,4.26,0,0,-3.85,0,1,4.26,1,0
+-4.19,-0.08,0.02,4.9,4.6,0.25,0.16,-3.97,-0.03,5,4.78,1,0
+-3.48,-0.01,0.05,15.2,4.72,0.28,0.2,-3.42,-0.01,14,4.8,0,0
+-4.49,-0.11,0.05,11.9,4.28,0.75,0.24,-4.49,-0.07,14,5.07,0,0
+-3.92,-0.02,0.09,18.7,4.14,0.18,0.3,-3.84,-0.01,14,4.26,0,0
+-4.18,-0.07,0.03,12.7,4.57,0.4,0.25,-4.1,-0.04,14,5.06,0,0
+-6.4,-0.01,0.07,33.4,1.88,0.34,0.36,-6.34,-0.01,14,2,0,0
+-3.36,-0.01,0.01,5,4.73,0.27,0.31,-3.29,-0.01,14,4.84,0,0
+-1.67,0.03,0.08,18.6,5.84,0.24,0.16,-2.01,0.01,6,5.76,1,0
+-2.87,0.02,0.06,15.8,4.86,0.05,0.01,-3.15,0.01,3,4.83,1,0
+-1.91,0.05,0.07,23.2,5.23,0.56,0.26,-2.28,0.03,14,4.91,0,0
+1.13,0.18,0.01,10,5.5,0.08,0,-2.01,0.04,2,5.42,1,0
+-6.08,0.01,0.02,4.9,1.92,0.22,0.25,-6.12,0,14,1.88,0,0
+-2.5,0.06,0.04,17.6,4.49,0.74,0.4,-2.94,0.04,14,4.13,0,0
+-5.55,-0.02,0.03,17.1,2.86,0.41,0.33,-5.44,-0.01,14,3.03,0,0
+0.02,0.08,0.04,11.9,6.54,0.62,0.25,-0.57,0.05,14,6.08,0,0
+-7,-0.01,0.08,26,1.31,0.18,0.2,-6.93,-0.01,14,1.44,0,0
+-1.67,0.05,0.02,7.8,5.42,2.68,2.44,-2.01,0.03,14,5.95,0,0
+-4,0.01,0.03,8.3,3.85,0.16,0.19,-4.09,0.01,14,3.76,0,0
+-3.98,-0.03,0.03,16.5,4.48,0.5,0.34,-3.81,-0.02,14,4.73,0,0
+-5.34,-0.03,0.06,12,3.12,0.31,0.22,-5.21,-0.02,14,3.31,0,0
+-2.68,0.09,0.05,10.8,3.64,0.48,0.2,-3.4,0.06,14,3.09,0,0
+-2.5,0.08,0.09,17.6,4.22,2.49,2.47,-3.05,0.05,14,4.7,0,0
+-2.66,-0.09,0.07,18.7,5.98,0.83,0.2,-2.66,-0.06,14,6.66,0,0
+2.36,0.15,0.03,14,7.3,0.14,0.33,0.12,0.05,4,7.11,1,0
+-6.04,-0.02,0.03,5.7,2.36,0.34,0.27,-5.93,-0.01,14,2.54,0,0
+-1.36,0.1,0.07,19.9,4.87,2.82,2.39,-2.09,0.06,14,5.26,0,0
+-1.9,0,0.09,9.4,6.03,0.17,0.21,-1.92,0,14,6.03,0,0
+-5.05,-0.08,0.02,4,3.72,0.54,0.25,-5.04,-0.05,14,4.28,0,0
+-1.43,-0.09,0.03,3.7,7.28,0.19,0.15,-1.23,-0.03,5,7.47,1,0
+-2.41,-0.09,0.03,4,6.32,0.28,0.29,-2.35,-0.04,8,6.66,0,0
+-0.15,0.07,0.01,3.4,6.61,0.78,0.36,-0.65,0.04,14,6.21,0,0
+-6.25,0,0.02,11.2,1.83,0.36,0.33,-6.26,0,14,1.84,0,0
+-4.84,-0.03,0.04,8,3.48,0.28,0.22,-4.71,-0.02,14,3.67,0,0
+-5.01,-0.03,0.06,6.1,3.43,0.46,0.32,-4.85,-0.02,14,3.67,0,0
+-3.53,-0.1,0.11,26.3,5.25,0.04,0.25,-3.41,-0.04,5,5.49,1,0
+-2.5,-0.11,0.04,27.2,6.17,0.54,0.17,-2.5,-0.07,12,6.88,0,0
+-3.66,0,0.07,15.9,4.23,0.75,0.68,-3.68,0,14,4.25,0,0
+-0.18,0.02,0.04,7.4,7.38,0.41,0.26,-0.31,0.01,13,7.27,0,0
+-1.7,-0.03,0.06,10.1,6.81,0.3,0.14,-1.47,-0.02,8,6.94,0,0
+-3.2,0.04,0.03,8.1,4.31,0.5,0.42,-3.49,0.02,9,4.2,0,0
+-6.11,-0.01,0.07,10.3,2.06,0.51,0.46,-6.09,0,14,2.12,0,0
+-0.94,0.09,0.09,9.6,5.55,0.73,0.23,-1.57,0.05,14,5.06,0,0
+-0.51,0.08,0.08,8.2,6.13,0.56,0.24,-1.07,0.05,14,5.69,0,0
+-4.72,-0.02,0.01,6.1,3.58,0.57,0.43,-4.64,-0.01,14,3.72,0,0
+-4.93,-0.01,0.03,15.6,3.29,0.31,0.34,-4.87,-0.01,14,3.37,0,0
+-7.26,-0.02,0.04,12.7,1.18,0.34,0.2,-7.14,-0.01,14,1.39,0,0
+-0.93,0.08,0.04,8.8,5.71,0.48,0.35,-1.5,0.05,14,5.26,0,0
+-4.13,-0.02,0.04,11.8,4.18,0.43,0.34,-4.05,-0.01,14,4.31,0,0
+-5.48,-0.02,0.09,14,2.98,0.36,0.34,-5.36,-0.02,14,3.18,0,0
+-1.9,0.01,0.03,6.1,5.78,0.19,0.32,-1.99,0.01,14,5.7,0,0
+-6.23,-0.02,0.03,15.7,2.13,0.29,0.21,-6.14,-0.01,14,2.27,0,0
+-3.24,0,0.02,5.3,4.88,0,0,-3.24,0,1,4.88,1,0
+-6.75,0,0.07,14.5,1.39,0.47,0.46,-6.74,0,14,1.44,0,0
+-1.94,-0.11,0.07,24.5,6.78,0.54,0.23,-1.91,-0.05,6,7.09,1,0
+-2.35,-0.1,0.05,16.8,6.28,0.67,0.26,-2.35,-0.06,14,7.02,0,0
+-3.44,0,0.04,14.4,4.45,3.55,3.6,-3.45,0,14,6.04,0,0
+-3.15,0,0.08,28.1,4.96,0.22,0.22,-3.14,0,8,4.97,0,0
+-1.63,0,0.02,6.2,6.22,0.3,0.31,-1.64,0,14,6.22,0,0
+-4.45,-0.08,0.03,12.5,4.3,0.61,0.23,-4.45,-0.05,14,4.87,0,0
+0.67,0.15,0.04,6.4,5.76,2.83,2.24,-0.55,0.09,14,5.72,0,0
+-6.3,-0.03,0.04,14.7,2.17,0.6,0.54,-6.16,-0.02,14,2.41,0,0
+1.68,0.12,0.06,21.2,7.27,0.37,0.22,0.55,0.07,11,6.73,0,1
+-4.15,-0.02,0.05,24.4,4.29,0.22,0.15,-4.01,-0.01,11,4.42,0,0
+-6.23,-0.02,0.18,20.5,2.16,0.48,0.32,-6.12,-0.01,14,2.33,0,0
+-3.36,-0.04,0.11,17.6,5.16,0.59,0.43,-3.18,-0.02,14,5.42,0,0
+-3.07,-0.01,0.07,24.7,4.88,0.24,0.27,-3.04,0,14,4.93,0,0
+-2.83,0,0.06,25.7,5.23,2.51,2.55,-2.81,0,14,5.85,0,0
+-1.13,0.05,0.09,15.9,6.05,0.03,0,-1.88,0.01,2,6.02,1,0
+-2.46,0.05,0.06,12.9,4.51,0.59,0.29,-2.81,0.03,14,4.19,0,0
+-5.85,-0.01,0.04,6.4,2.44,0.38,0.37,-5.78,-0.01,14,2.56,0,0
+-2.85,-0.01,0.05,12.9,5.14,0.4,0.39,-2.82,0,14,5.2,0,0
+0.68,0.16,0.06,6.1,5.6,0.32,0.27,-1.6,0.05,4,5.4,1,0
+-4.94,0.02,0.08,17,2.85,0.39,0.42,-5.04,0.01,14,2.76,0,0
+0.77,0.12,0.02,6.1,6.39,3.58,3.19,-0.25,0.07,12,7.24,0,0
+-3.59,-0.04,0.04,36,4.89,0.64,0.53,-3.39,-0.03,14,5.22,0,0
+-5.76,-0.06,0.02,3.8,3,0.54,0.38,-5.61,-0.04,14,3.45,0,0
+0.83,0.16,0.02,16.6,5.53,3.45,2.73,-0.53,0.1,14,5.82,0,0
+-3.57,-0.01,0.01,5.2,4.51,0.41,0.39,-3.54,0,14,4.56,0,0
+-4.78,-0.13,0.06,7.9,3.99,0.83,0.18,-4.78,-0.08,13,4.89,0,0
+-2.93,0,0.08,18.2,5.18,0,0,-2.93,0,1,5.18,1,0
+-6.5,-0.01,0.05,13.4,1.7,0.25,0.31,-6.47,0,14,1.78,0,0
+-5.49,-0.02,0.03,5.9,2.83,0.44,0.46,-5.41,-0.01,14,2.96,0,0
+-3.53,-0.12,0.06,13.8,5.17,0.94,0.19,-3.53,-0.08,14,6.11,0,0
+-4.03,0.02,0.06,26.6,3.82,2.28,2.18,-4.13,0.01,14,4.21,0,0
+-2.06,0.03,0.02,15.4,5.51,0.62,0.43,-2.24,0.02,14,5.35,0,0
+-2.4,0,0.06,12,5.57,0.39,0.37,-2.38,0,14,5.61,0,0
+-3.37,-0.03,0.01,7,4.89,0.57,0.4,-3.22,-0.02,14,5.12,0,0
+-4.67,-0.08,0.05,16.1,4.07,0.53,0.19,-4.67,-0.05,14,4.67,0,0
+-3.28,-0.01,0.01,8.1,4.78,2.43,2.48,-3.24,0,14,5.4,0,0
+-3,0,0.03,13.6,5.14,0.32,0.3,-2.97,0,14,5.19,0,0
+-1.38,-0.15,0.06,28.3,7.38,0.07,0,-1.12,-0.03,2,7.46,1,0
+-4.77,0,0.03,18.4,3.35,0.21,0.23,-4.75,0,14,3.39,0,0
+-0.21,0.09,0.06,12.9,6.2,0.67,0.35,-0.87,0.06,14,5.71,0,0
+-2.91,-0.12,0.02,3.3,5.85,0.48,0.15,-2.91,-0.06,7,6.25,1,0
+-6.13,-0.01,0.03,9.7,2.1,0.26,0.29,-6.08,-0.01,14,2.18,0,0
+-7.03,-0.01,0.02,4.4,1.29,0.47,0.47,-6.96,-0.01,14,1.42,0,0
+-0.8,0.07,0.05,16.1,5.98,0.53,0.21,-1.31,0.05,14,5.56,0,0
+-4.88,-0.06,0.04,9.2,3.88,0.42,0.25,-4.72,-0.04,14,4.3,0,0
+-5.15,-0.02,0.04,16.5,3.21,0.44,0.3,-5.05,-0.01,14,3.36,0,0
+-2.38,0.07,0.05,11,4.41,0.58,0.3,-2.9,0.05,14,3.99,0,0
+-0.83,0.1,0.05,15.1,5.32,0.53,0.28,-1.61,0.06,14,4.74,0,0
+-3.41,-0.17,0.03,8.3,5.37,0.18,0.19,-3.41,-0.07,5,5.76,1,0
+0.52,0.1,0.08,13.4,6.7,0.67,0.25,-0.23,0.06,14,6.15,0,0
+-4.51,-0.09,0.06,15.8,4.22,0.79,0.17,-4.51,-0.06,14,4.93,0,0
+-1.28,0.02,0.05,14.7,6.41,0.01,0,-1.61,0,2,6.4,1,0
+-2.73,-0.09,0.03,5.2,5.83,0.68,0.24,-2.73,-0.06,14,6.53,0,0
+-1.76,0.09,0.07,33.3,4.65,0.81,0.23,-2.44,0.06,14,4.14,0,0
+0.76,0.09,0.02,2.2,7.23,0.04,0,-0.58,0.02,2,7.18,1,0
+-7.21,-0.03,0.04,5.4,1.28,0.47,0.29,-7.07,-0.02,14,1.52,0,0
+-0.52,0.09,0.08,13.3,5.97,0.09,0.18,-1.65,0.03,4,5.86,1,0
+-5.53,0.02,0.08,13.6,2.16,0.49,0.39,-5.68,0.02,14,2.01,0,0
+-3.89,-0.03,0.04,18.3,4.51,0.2,0.19,-3.76,-0.02,14,4.69,0,0
+-4.54,-0.08,0.01,3.1,4.25,0.07,0.14,-4.25,-0.03,4,4.39,1,0
+-3.15,0,0.04,18.5,4.84,3.76,3.86,-3.13,0,14,6.71,0,0
+-2.26,-0.07,0.05,17.2,6.52,0.08,0.1,-1.87,-0.02,3,6.59,1,0
+-6.98,-0.02,0.09,16,1.46,0.41,0.38,-6.86,-0.02,14,1.68,0,0
+-4,-0.07,0.05,17.2,4.72,0.82,0.33,-3.9,-0.04,14,5.21,0,0
+-4.35,-0.03,0.13,12.4,4.15,0.07,0.16,-4.16,-0.01,8,4.26,0,0
+-3.3,0.03,0.03,8.1,4.3,1.99,1.93,-3.47,0.02,14,4.73,0,0
+-3.54,-0.02,0.02,12.9,4.81,0.16,0.16,-3.44,-0.01,14,4.95,0,0
+-4.09,-0.07,0.11,14.5,4.68,0.81,0.3,-4.03,-0.05,14,5.21,0,0
+-4.1,-0.04,0.03,16.1,4.61,0.05,0.06,-3.67,-0.01,3,4.66,1,0
+-2.89,0.04,0.08,18.3,4.52,2.67,2.58,-3.14,0.02,14,5.07,0,0
+-3.64,0.01,0.02,8.9,4.23,0.23,0.25,-3.76,0.01,8,4.19,0,0
+-2,0.07,0.06,30.2,4.92,0.59,0.25,-2.46,0.04,14,4.53,0,0
+-2.51,0.08,0.05,15.2,4.15,0.67,0.23,-3.08,0.05,14,3.69,0,0
+-4.44,-0.03,0.08,20.9,3.98,3.26,3.5,-4.3,-0.02,14,5.74,0,0
+-4.59,0,0.03,2.9,3.53,0,0,-4.59,0,1,3.53,1,0
+1.03,0.11,0.01,4.5,6.97,0.59,0.21,0.2,0.07,14,6.37,0,0
+-7.23,-0.01,0.1,15.2,1.03,0.22,0.19,-7.17,-0.01,14,1.12,0,0
+-5.09,-0.02,0.09,13.5,3.24,0.4,0.38,-5.01,-0.01,14,3.37,0,0
+-2.38,0.02,0.03,15.3,5.14,2.54,2.48,-2.53,0.02,14,5.84,0,0
+-2.63,-0.01,0.09,19.2,5.55,0.18,0.14,-2.58,-0.01,14,5.61,0,0
+-4.06,-0.02,0.07,36.3,4.26,0.42,0.37,-3.97,-0.01,14,4.4,0,0
+-7.22,-0.01,0.03,10.5,1.04,0.22,0.26,-7.16,-0.01,14,1.15,0,0
+-3.65,-0.03,0.02,12.8,4.95,0.02,0,-3.27,-0.01,2,4.97,1,0
+-4.17,0,0.11,22,3.84,3.18,3.16,-4.2,0,14,5.12,0,0
+-1.04,-0.01,0.03,8.8,7.03,0.32,0.31,-0.99,-0.01,14,7.11,0,0
+-6.08,-0.01,0.08,12.9,2.07,0.23,0.25,-6.05,0,14,2.12,0,0
+-2.22,-0.04,0.05,13.1,6.3,0.51,0.36,-2.02,-0.03,14,6.6,0,0
+-2.59,0,0.02,4.3,5.52,0,0,-2.59,0,1,5.52,1,0
+-5.91,0,0.1,10.3,2.14,0.29,0.24,-5.93,0,14,2.13,0,0
+-2.53,-0.09,0.03,5,6.11,0.8,0.27,-2.53,-0.06,14,6.8,0,0
+-3.5,0.04,0.08,15.2,3.92,0.33,0.19,-3.79,0.02,12,3.71,0,0
+-1.5,0.07,0.02,4.7,5.28,0.62,0.29,-2.1,0.04,11,4.96,0,0
+-5.87,-0.02,0.02,7.6,2.49,0.36,0.29,-5.78,-0.01,14,2.63,0,0
+-3.58,-0.02,0.05,23.3,4.63,3.27,3.32,-3.49,-0.01,14,6.04,0,0
+-2.48,0,0.03,19.4,5.47,0.25,0.24,-2.46,0,14,5.5,0,0
+-5.27,0.01,0.07,18.3,2.67,0.46,0.43,-5.32,0.01,14,2.63,0,0
+-3.55,0.02,0.09,18.7,4.17,0.3,0.22,-3.69,0.01,14,4.04,0,0
+-4.13,-0.01,0.07,13.4,4.13,0.4,0.4,-4.07,-0.01,14,4.23,0,0
+-0.81,0.11,0.03,9.4,5.2,0.15,0.01,-2.42,0.03,3,5.09,1,0
+-3.82,-0.03,0.01,2.7,4.65,0.05,0.09,-3.56,-0.01,3,4.69,1,0
+-2.47,0.05,0.05,24.6,4.6,2.54,2.36,-2.84,0.03,14,5.11,0,0
+-5.13,-0.13,0.07,15.4,3.65,0.94,0.21,-5.13,-0.08,14,4.63,0,0
+-3.58,-0.02,0.05,10.9,4.76,0.65,0.63,-3.48,-0.01,14,4.93,0,0
+-5.26,-0.09,0.08,12.4,3.51,0.84,0.26,-5.26,-0.06,14,4.21,0,0
+-3.74,-0.02,0.01,4.3,4.46,2.02,2.17,-3.64,-0.01,14,4.99,0,0
+-5.13,-0.01,0.04,12.8,3.05,0.3,0.29,-5.1,0,14,3.1,0,0
+-3.19,-0.1,0.03,10.8,5.52,0.68,0.23,-3.19,-0.06,14,6.23,0,0
+-4.24,-0.09,0.05,16.9,4.52,0.82,0.18,-4.24,-0.06,14,5.21,0,0
+1.9,0.17,0.08,19.4,6.3,3.59,2.72,0.46,0.11,14,6.67,0,0
+-4.3,0.01,0.05,19.9,3.65,2.18,2.18,-4.34,0,14,4.28,0,0
+-1.89,0,0.09,11.3,6.18,0.41,0.4,-1.87,0,14,6.22,0,0
+-3.84,-0.12,0.02,6.6,4.89,1.12,0.34,-3.84,-0.07,14,5.79,0,0
+-3.6,0,0.06,17,4.42,0.37,0.36,-3.59,0,14,4.47,0,0
+-3.16,0.02,0.02,2.9,4.55,3.46,3.52,-3.31,0.01,11,6.09,0,0
+1.62,0.12,0.07,18.6,7.2,0.79,0.32,0.63,0.08,14,6.54,0,1
+-3.41,0,0.06,22.9,4.7,0,0,-3.41,0,1,4.7,1,0
+0.96,0.13,0.07,29.9,6.56,0.92,0.26,-0.14,0.08,12,5.98,0,0
+3.24,0.22,0.06,16.3,6.49,0.09,0.18,-0.26,0.07,4,6.2,1,0
+-1.92,0.02,0.08,23,5.76,0.52,0.41,-2.07,0.01,14,5.65,0,0
+-2.83,-0.02,0.03,18.6,5.62,0.15,0.22,-2.63,-0.01,6,5.69,1,0
+-3.86,0.03,0.05,4.8,3.69,0.37,0.26,-4.04,0.02,14,3.53,0,0
+-6.03,0.01,0.05,18.5,1.92,0.18,0.16,-6.08,0.01,14,1.86,0,0
+-2.91,0,0.03,5.6,5.11,0.36,0.35,-2.9,0,14,5.14,0,0
+-5.24,-0.02,0.05,9.3,3.13,0.47,0.4,-5.14,-0.01,14,3.3,0,0
+2.35,0.15,0.1,16.5,7.35,0.91,0.3,1.13,0.09,14,6.58,0,1
+-5.24,0.02,0.04,17.9,2.53,0.29,0.23,-5.38,0.01,12,2.42,0,0
+-2.7,-0.13,0.09,11.2,5.99,0.47,0.2,-2.7,-0.08,11,6.74,0,0
+-5.66,0,0.04,6.9,2.37,0.31,0.25,-5.67,0,14,2.36,0,0
+-3.92,0.02,0.02,5.6,3.75,0.31,0.34,-4.07,0.01,14,3.62,0,0
+-5.29,0,0.02,5.5,2.75,0.29,0.29,-5.3,0,14,2.75,0,0
+-6.41,0,0.04,14.5,1.63,0.29,0.28,-6.43,0,14,1.62,0,0
+-2.74,0.04,0.09,17,4.73,0.41,0.46,-2.98,0.02,14,4.51,0,0
+-5.13,0.01,0.02,3.4,2.76,0.22,0.29,-5.19,0.01,14,2.7,0,0
+-5.39,0.01,0.07,18.5,2.62,0.41,0.37,-5.42,0.01,14,2.6,0,0
+-3.97,-0.05,0.04,11.1,4.76,0.33,0.19,-3.74,-0.03,13,5.06,0,0
+-3.93,0.01,0.05,11,3.91,0.31,0.26,-4.01,0.01,14,3.83,0,0
+-0.06,0.14,0.1,13.6,5.08,3.05,2.98,-1.24,0.09,14,5.48,0,0
+-0.49,0.13,0.04,10,5.01,0.73,0.27,-1.55,0.08,14,4.29,0,0
+-3.89,0.01,0.02,3.5,4.08,0.16,0.11,-3.99,0,3,4.08,1,0
+-6.33,-0.02,0.03,14.9,2.07,0.17,0.21,-6.22,-0.01,14,2.24,0,0
+-1.9,0.07,0.05,18.4,4.82,2.64,2.51,-2.43,0.05,14,5.15,0,0
+-5.05,0,0.04,13.5,2.96,0.35,0.34,-5.08,0,14,2.94,0,0
+-1.28,0.08,0.06,10.3,5.45,0.36,0.2,-2.24,0.03,4,5.36,1,0
+-0.15,0.14,0.04,17.8,5.23,0.8,0.3,-1.27,0.09,14,4.51,0,0
+-0.98,0,0.03,17.1,7.12,0,0,-0.98,0,1,7.12,1,0
+-4.68,0,0.03,8.2,3.25,0.27,0.27,-4.7,0,14,3.24,0,0
+-3.78,0.03,0.09,16.7,3.84,2.71,2.62,-3.95,0.02,14,4.52,0,0
+0.56,0.14,0.04,8.5,5.94,0.78,0.15,-0.55,0.09,14,5.2,0,0
+-1.68,0.1,0.06,18.3,4.41,0.57,0.23,-2.49,0.07,14,3.82,0,0
+-3.87,-0.01,0.04,13.6,4.38,0.37,0.33,-3.8,-0.01,14,4.48,0,0
+-1.93,-0.03,0.07,32.4,6.54,0.26,0.19,-1.66,-0.01,3,6.57,1,0
+-5.06,0,0.12,27.8,2.98,0.4,0.36,-5.08,0,14,2.97,0,0
+-2.24,-0.05,0.01,1.9,6.45,0.27,0.35,-2.01,-0.03,12,6.76,0,0
+-2.34,0.02,0.01,4.1,5.41,0.28,0.22,-2.45,0.01,14,5.32,0,0
+-2.91,-0.07,0.05,17.6,5.78,0.56,0.19,-2.88,-0.05,14,6.32,0,0
+-3.61,-0.01,0.04,7.9,4.47,0.45,0.42,-3.55,-0.01,14,4.57,0,0
+-1.47,0.07,0.02,7.2,5.28,2.09,2.04,-1.94,0.04,14,5.47,0,0
+1.14,0.18,0.05,3.6,5.38,1.17,0.18,-0.46,0.12,14,4.45,0,0
+-4.71,-0.05,0.02,2.4,4,0.54,0.21,-4.5,-0.03,14,4.32,0,0
+-4.95,0,0.02,3.7,3.13,0.2,0.21,-4.93,0,14,3.18,0,0
+0.49,0.14,0.06,12.7,5.77,2.99,2.29,-0.62,0.09,14,6.08,0,0
+-3.94,0,0.03,11,4.17,0.39,0.38,-3.93,0,14,4.19,0,0
+-3.45,-0.01,0.05,18.4,4.79,0.02,0.02,-3.36,0,3,4.8,1,0
+-0.1,0.06,0.09,10.1,6.81,0.47,0.3,-0.52,0.04,14,6.46,0,0
+-0.23,0.15,0.01,3.6,4.85,2.79,2.04,-1.46,0.09,14,4.81,0,0
+-5.77,0.01,0.02,6.2,2.12,0.2,0.19,-5.84,0.01,14,2.04,0,0
+-1.16,-0.01,0.04,9.5,7.02,0.01,0.09,-1.09,0,5,7.04,1,0
+-3.58,0,0.07,12.4,4.44,0.24,0.25,-3.59,0,14,4.44,0,0
+-6.79,0,0.09,13.5,1.34,0.34,0.36,-6.78,0,14,1.37,0,0
+-6.41,0.02,0.02,10,1.38,0,0.25,-6.53,0.01,14,1.23,0,0
+-2.87,0.06,0.03,14.5,4.13,0.6,0.25,-3.3,0.04,14,3.76,0,0
+-2.43,0.06,0.03,29.8,4.48,2.46,2.48,-2.87,0.04,14,4.96,0,0
+-0.64,0.11,0.02,8.1,5.25,2.8,2.79,-1.51,0.07,14,5.68,0,0
+-0.47,0.01,0.04,9.2,7.38,0.18,0.17,-0.61,0,4,7.36,1,0
+-0.87,0.08,0.02,8,5.83,0.73,0.32,-1.42,0.05,14,5.4,0,0
+-2.52,0.07,0.04,21.1,4.35,3.44,3.11,-3,0.04,14,5.43,0,0
+-2.06,0.05,0.11,15.8,5.12,0.18,0.18,-2.55,0.03,8,4.95,0,0
+-6.15,-0.01,0.08,38.7,2.13,0.29,0.26,-6.08,-0.01,14,2.25,0,0
+-5.88,-0.06,0.02,3.7,2.89,0.4,0.27,-5.72,-0.04,14,3.32,0,0
+2.6,0.18,0.04,26.6,6.69,2.74,1.7,1.01,0.12,14,6.24,0,0
+-5.67,0,0.06,8.5,2.37,0.31,0.29,-5.69,0,14,2.35,0,0
+-1.17,0.11,0.06,16.7,4.82,0.05,0,-2.93,0.02,2,4.77,1,0
+-4.56,-0.09,0.06,18.2,4.22,0.59,0.26,-4.56,-0.05,13,4.82,0,0
+-3.74,-0.02,0.06,10.1,4.54,0.34,0.26,-3.65,-0.01,14,4.67,0,0
+-4.25,-0.12,0.02,6.3,4.54,0.06,0,-3.91,-0.02,2,4.61,1,0
+-5.3,0.01,0.03,4.2,2.68,0.54,0.5,-5.34,0,14,2.66,0,0
+-2.65,0,0.05,17.4,5.21,0.4,0.42,-2.65,0,14,5.23,0,0
+-4.1,-0.07,0.03,8.6,4.59,0.51,0.18,-4.01,-0.04,14,5.07,0,0
+-5.57,-0.01,0.02,3.6,2.71,0.26,0.25,-5.5,-0.01,14,2.8,0,0
+-3.07,-0.02,0.03,4.4,5.35,0.06,0.06,-2.84,-0.01,3,5.37,1,0
+-2.42,0.03,0.08,11.2,5.06,3.43,3.43,-2.61,0.02,14,6.31,0,0
+-0.76,0.12,0.03,7.7,5.09,0.61,0.18,-1.99,0.06,8,4.73,0,0
+-2.98,-0.09,0.05,13.7,5.73,0.62,0.12,-2.98,-0.05,14,6.36,0,0
+-2.82,0,0.05,15.2,5.35,0.13,0.18,-2.78,0,6,5.38,1,0
+-4.11,0,0.02,5.2,3.93,0.28,0.3,-4.1,0,14,3.97,0,0
+-3.44,-0.08,0.16,22.4,5.31,0.62,0.24,-3.43,-0.05,13,5.85,0,0
+-1.64,-0.09,0.02,7,7.1,0.12,0.12,-1.41,-0.03,4,7.25,1,0
+-3.92,-0.02,0.12,13.9,4.41,2.99,3.14,-3.81,-0.01,14,5.86,0,0
+-5.64,0,0.08,26.8,2.49,0.33,0.32,-5.64,0,14,2.52,0,0
+-4.14,0.02,0.05,13.7,3.66,0.27,0.27,-4.25,0.01,14,3.55,0,0
+0.5,0.11,0.06,7,6.41,0.83,0.31,-0.36,0.07,14,5.8,0,1
+1.22,0.16,0.15,49.8,5.93,0.5,0.15,-0.77,0.08,7,5.5,1,0
+-0.64,0.1,0.06,17.2,5.48,0.11,0.14,-2.16,0.03,3,5.38,1,0
+-3.62,-0.08,0.02,11.3,5.15,0.24,0.2,-3.54,-0.04,10,5.53,0,0
+-4.51,0,0.01,2.8,3.6,3.07,3.11,-4.49,0,14,4.55,0,0
+-5.23,-0.08,0.04,18.8,3.54,0.46,0.24,-5.21,-0.05,14,4.1,0,0
+-3.95,0.02,0.1,24.2,3.85,0.38,0.36,-4.06,0.01,14,3.76,0,0
+-4.68,0.01,0.13,24.2,3.17,0.3,0.28,-4.74,0.01,14,3.11,0,0
+-2.32,-0.07,0.09,14.2,6.24,0.78,0.29,-2.25,-0.04,14,6.74,0,0
+-4.34,-0.02,0.04,9.6,3.97,3.28,3.44,-4.24,-0.01,14,5.51,0,0
+-5.58,-0.08,0.02,9.7,3.19,0.73,0.34,-5.56,-0.05,14,3.76,0,0
+-6.47,-0.01,0.06,26.3,1.79,0.38,0.36,-6.41,-0.01,14,1.89,0,0
+-0.13,0.18,0.11,11.8,4.24,0.35,0.08,-3.03,0.05,3,4.08,1,0
+-1.07,0.04,0.05,14.8,6.35,0.3,0.31,-1.3,0.02,14,6.15,0,0
+-4.92,0,0.04,15.1,3.11,0.27,0.26,-4.94,0,14,3.11,0,0
+1.8,0.22,0.1,24.2,5.03,2.06,2.39,-0.64,0.12,10,5.34,0,0
+-4.42,0.01,0.09,18.5,3.49,0.35,0.38,-4.47,0,14,3.47,0,0
+-2.51,0.09,0.06,12.9,3.96,0.56,0.51,-3.16,0.06,14,3.47,0,0
+-4.99,-0.01,0.04,9.1,3.28,0.27,0.23,-4.91,-0.01,14,3.39,0,0
+-5.55,0.01,0.01,4.3,2.45,0.35,0.33,-5.59,0,14,2.42,0,0
+0.55,0.12,0.05,22,6.38,0.06,0,-1.34,0.02,2,6.32,1,0
+-1,0,0.06,13.6,7.09,0.06,0.07,-0.97,0,6,7.1,1,0
+-4.96,0,0.08,22,3.1,0.31,0.26,-4.97,0,14,3.1,0,0
+-2.58,-0.07,0.01,5.3,6.16,0.22,0.27,-2.4,-0.04,9,6.46,0,0
+-5.92,0.01,0.02,4.3,2.02,0.32,0.3,-5.98,0.01,14,1.96,0,0
+-4.05,-0.11,0.06,16.3,4.74,0.26,0.07,-4.05,-0.05,7,5.11,1,0
+-1.17,0.05,0.06,20.5,6.03,0.82,0.47,-1.5,0.03,14,5.78,0,0
+-1.81,0.05,0.03,15.2,5.21,2.87,2.75,-2.19,0.03,14,5.88,0,0
+-4.02,0.04,0.04,10.8,3.48,0.18,0.24,-4.33,0.02,8,3.37,0,0
+-4.57,0,0.03,5.3,3.47,0.23,0.28,-4.58,0,14,3.47,0,0
+-0.89,0.04,0.09,28.9,6.41,0.43,0.24,-1.17,0.03,14,6.15,0,0
+-0.16,0.12,0.05,10.5,5.62,0.61,0.24,-1.1,0.08,14,4.97,0,0
+-1.99,0.03,0.04,5.2,5.62,0.34,0.23,-2.16,0.02,14,5.45,0,0
+-1.22,0.12,0.03,6.5,4.58,0.68,0.26,-2.16,0.07,14,3.92,0,0
+-1.15,0.07,0.07,9.7,5.74,0.13,0.07,-2.07,0.02,3,5.68,1,0
+-1.37,0.09,0.06,15,5.04,0.62,0.23,-2.04,0.06,14,4.52,0,0
+1.45,0.18,0.1,24,5.86,0.96,0.24,-0.07,0.11,14,4.95,0,1
+-5.72,0.01,0.05,24.4,2.14,0.2,0.17,-5.8,0.01,14,2.04,0,0
+-6.13,0.01,0.08,26.4,1.78,0.33,0.3,-6.21,0.01,14,1.7,0,0
+-1.54,0.1,0.01,7.5,4.56,2.42,2.66,-2.35,0.07,14,5.02,0,0
+-5.76,0,0.05,9.8,2.29,0.31,0.33,-5.78,0,14,2.29,0,0
+-2.11,0,0.07,12.6,5.86,0.26,0.29,-2.13,0,14,5.85,0,0
+-2.57,0.01,0.07,14.2,5.1,3.25,3.15,-2.66,0.01,14,6.03,0,0
+-1.63,0.05,0.06,23.3,5.46,3.34,3.01,-1.95,0.03,14,6.35,0,0
+-2.77,0.06,0.03,11.7,4.06,0.53,0.24,-3.19,0.04,14,3.7,0,0
+-3.27,0.01,0.08,20.3,4.54,3.3,3.28,-3.31,0.01,14,5.75,0,0
+-1.35,0.01,0.08,18.1,6.44,0.39,0.42,-1.39,0,14,6.43,0,0
+-3.75,-0.01,0.02,4.2,4.39,0.37,0.38,-3.72,0,14,4.44,0,0
+-1.41,0.06,0.09,16.7,5.44,2.94,2.77,-1.84,0.04,14,6.13,0,0
+-3.11,0,0.04,10.5,4.69,0.36,0.32,-3.13,0,14,4.68,0,0
+-1.09,0.09,0.05,9,5.27,0.68,0.24,-1.78,0.06,14,4.75,0,0
+-3.83,0.01,0.03,11.7,4,0.25,0.29,-3.87,0,14,3.96,0,0
+-4.49,-0.01,0.1,10.8,3.65,0.34,0.42,-4.43,-0.01,14,3.74,0,0
+-5.68,0,0.05,15.4,2.47,0.29,0.29,-5.66,0,14,2.51,0,0
+-5.34,0,0.03,9.2,2.74,0.45,0.45,-5.32,0,14,2.79,0,0
+-1.83,-0.27,0.02,2.6,6.93,0.18,0.06,-1.83,-0.07,3,7.22,1,0
+-3.48,0.04,0.03,8.9,3.88,2.46,2.23,-3.75,0.03,14,4.34,0,0
+-1.71,0.05,0.04,31.5,5.45,1.96,1.77,-2.04,0.03,14,5.62,0,0
+-1.35,0,0.04,14.9,6.76,0,0,-1.35,0,1,6.76,1,0
+-4.49,-0.16,0.02,9,4.3,0.08,0,-4.26,-0.03,2,4.39,1,0
+-0.67,0.1,0.08,16.3,5.49,0.66,0.23,-1.45,0.06,14,4.91,0,0
+-3.42,-0.01,0.02,2.6,4.78,2.63,2.76,-3.34,-0.01,14,5.56,0,0
+-6.72,-0.01,0.04,10.9,1.5,0.29,0.3,-6.68,-0.01,14,1.58,0,0
+-5.35,-0.06,0.07,17.1,3.42,0.55,0.31,-5.18,-0.04,14,3.83,0,0
+-4.16,0,0.05,18.1,3.96,0.54,0.54,-4.15,0,14,3.99,0,0
+-1.79,0.08,0.09,16,4.8,2.85,2.43,-2.36,0.05,14,5.14,0,0
+-1.67,0.03,0.08,28.6,5.88,0.29,0.22,-1.86,0.02,14,5.7,0,0
+-1.67,-0.03,0.06,10.2,6.78,0.17,0.26,-1.48,-0.02,11,6.96,0,0
+-2.75,-0.12,0.08,21,6.01,0.26,0.12,-2.75,-0.05,6,6.33,1,0
+-5.29,0,0.01,3.3,2.74,0.32,0.31,-5.3,0,14,2.74,0,0
+0.61,0.12,0.03,13.5,6.4,1.11,0.46,-0.31,0.07,14,5.77,0,0
+0.99,0.11,0.04,16.2,6.89,0.66,0.47,0.13,0.07,14,6.28,0,1
+-0.64,0.05,0.07,19.1,6.45,0.41,0.18,-0.99,0.03,14,6.13,0,0
+-1.99,0.06,0.07,13.9,4.79,0.51,0.17,-2.43,0.04,14,4.42,0,0
+-6.16,0.02,0.02,5.5,1.65,0.51,0.49,-6.26,0.01,14,1.55,0,0
+6.02,0.38,0.04,19.1,7.16,0.17,0,0.45,0.08,2,6.99,1,0
+-3.91,0,0.08,31.6,4.18,2.75,2.81,-3.89,0,14,5.4,0,0
+-5.44,-0.02,0.05,14.1,2.95,0.37,0.19,-5.33,-0.01,14,3.1,0,0
+-1.93,0.11,0.06,12.3,3.97,1.17,0.27,-2.82,0.07,14,3.34,0,0
+-1.2,0.11,0.05,19.5,4.77,0.62,0.31,-2.24,0.06,10,4.34,0,0
+-3.14,0.01,0.06,31.4,4.72,0.27,0.26,-3.17,0,14,4.69,0,0
+-6.39,-0.03,0.08,20.5,2.18,0.36,0.17,-6.22,-0.02,14,2.45,0,0
+-4.13,-0.01,0.06,37.2,4.14,0.44,0.35,-4.06,-0.01,14,4.23,0,0
+-2.68,0,0.01,4.6,5.42,0,0,-2.68,0,1,5.42,1,0
+-4.01,-0.01,0.08,17.7,4.2,0.29,0.32,-3.96,-0.01,14,4.27,0,1
+-2.44,-0.11,0.04,13.8,6.29,0.21,0.31,-2.44,-0.06,8,6.71,0,0
+-1.55,0.09,0.04,8.1,4.84,0.79,0.28,-2.23,0.06,14,4.33,0,0
+-7.23,-0.01,0.02,5.8,1.01,0.41,0.39,-7.17,-0.01,14,1.12,0,0
+-5.63,0.01,0.07,12.3,2.32,0.34,0.27,-5.69,0.01,14,2.27,0,0
+-1.05,0.09,0.05,22.3,5.44,0.65,0.28,-1.69,0.05,14,4.95,0,0
+-3.93,-0.03,0.05,15,4.56,2.42,2.62,-3.77,-0.02,14,5.33,0,0
+-6.48,0.02,0.05,8.5,1.26,0.41,0.28,-6.61,0.01,14,1.1,0,0
+-3.76,-0.02,0.06,23.4,4.38,0.37,0.36,-3.68,-0.01,14,4.5,0,0
+-3.17,-0.09,0.03,5.8,5.53,0.77,0.22,-3.17,-0.06,14,6.18,0,0
+-4.2,0,0.01,2.1,3.75,0.31,0.34,-4.21,0,14,3.75,0,0
+-3.31,0.04,0.06,9.3,4.05,0.48,0.37,-3.57,0.03,14,3.81,0,0
+-3.68,-0.02,0.01,3.6,4.75,0.32,0.37,-3.55,-0.01,13,4.91,0,0
+-6.13,0.01,0.08,14.9,1.81,0.13,0.18,-6.18,0.01,14,1.76,0,0
+-6.91,0,0.03,8.7,1.19,0.11,0.16,-6.91,0,14,1.21,0,0
+-1.57,0.04,0.04,12.1,5.84,0.4,0.21,-1.82,0.03,14,5.61,0,0
+-5.52,-0.01,0.02,3.7,2.67,0.27,0.27,-5.49,0,14,2.72,0,0
+-4.74,0,0.08,11.6,3.3,0.17,0.22,-4.74,0,14,3.31,0,0
+0.52,0.19,0.02,9.9,4.5,0.09,0,-2.96,0.04,2,4.41,1,0
+-1.42,-0.31,0.08,17.3,7.27,0.26,0.1,-1.42,-0.1,4,7.79,1,0
+-4.66,0.02,0.03,13.7,3.06,0.31,0.21,-4.78,0.01,14,2.94,0,0
+-1.23,0.1,0.04,12.7,4.93,0.33,0.25,-2.18,0.06,10,4.52,0,0
+-2.6,0.06,0.02,9,4.37,2.07,2.12,-3.03,0.04,14,4.67,0,0
+-3.59,0,0.04,14.2,4.47,0.25,0.26,-3.59,0,14,4.49,0,0
+-4.17,-0.08,0.12,22.4,4.57,0.66,0.18,-4.15,-0.05,14,5.12,0,0
+-1.74,0.02,0.04,7.5,5.75,3.35,3.18,-1.86,0.01,14,6.68,0,0
+-4.33,0.02,0.06,29.8,3.45,0.3,0.29,-4.43,0.01,14,3.36,0,0
+-2.49,0.03,0.04,13.8,5.12,0.33,0.35,-2.67,0.02,14,4.97,0,0
+-2.81,-0.09,0.08,15,5.88,0.71,0.18,-2.81,-0.06,14,6.51,0,0
+1.03,0.13,0.07,17.9,6.34,3.33,2.67,-0.05,0.08,14,6.81,0,0
+-2.36,-0.05,0.03,14.5,6.19,0.5,0.22,-2.17,-0.03,14,6.58,0,0
+-1.56,0.02,0.01,2.6,6.06,2.82,2.75,-1.67,0.01,14,7.11,0,0
+-4.06,-0.12,0.05,7.7,4.73,0.1,0.02,-3.87,-0.03,3,4.86,1,0
+-1.38,0,0.06,27.7,6.72,0,0,-1.38,0,1,6.72,1,1
+-3.8,-0.13,0.08,32.2,4.99,0.06,0,-3.5,-0.03,2,5.06,1,0
+-2.46,0.02,0.05,13.4,5.37,0.39,0.35,-2.55,0.01,14,5.28,0,0
+4.72,0.63,0.03,24.9,5.88,0.27,0,0.27,0.13,2,5.61,1,0
+-5.75,0.02,0.09,14.3,2.1,0.41,0.31,-5.84,0.01,14,2.01,0,0
+1.79,0.16,0.06,8.8,6.66,0.12,0.03,-0.7,0.04,3,6.51,1,0
+-1.55,0.05,0.07,21.9,5.66,0.4,0.3,-1.88,0.03,14,5.39,0,0
+-4.26,-0.08,0.06,8.3,4.5,0.66,0.19,-4.26,-0.05,14,5.11,0,0
+-6.8,0,0.04,5.2,1.32,0.34,0.38,-6.79,0,14,1.35,0,0
+-2.92,0,0.04,20.5,5.12,0.29,0.29,-2.92,0,14,5.13,0,0
+0.94,0.18,0.01,5.2,5.28,0.81,0.26,-0.62,0.11,14,4.36,0,0
+-5.18,0.02,0.05,22.5,2.63,0.42,0.27,-5.29,0.01,14,2.53,0,0
+-5.57,-0.07,0.07,26.7,3.21,0.59,0.19,-5.5,-0.04,14,3.72,0,0
+1.52,0.14,0.02,8.7,6.81,1.05,0.19,0.39,0.09,14,6.08,0,0
+-2.9,-0.14,0.05,23.5,5.86,0.47,0.19,-2.9,-0.06,7,6.31,1,0
+-4.16,-0.05,0.07,9.1,4.52,0.67,0.26,-3.94,-0.03,14,4.87,0,0
+0.17,0.1,0.03,4.7,6.34,0.22,0.21,-1.19,0.03,4,6.21,1,1
+-4.26,-0.07,0.03,6.4,4.46,0.52,0.21,-4.18,-0.04,14,4.95,0,0
+-3.38,0.03,0.06,14.3,4.27,0.27,0.16,-3.55,0.02,14,4.11,0,0
+1.73,0.16,0.02,4.5,6.55,0.87,0.32,0.4,0.1,14,5.73,0,0
+-3.15,-0.14,0.07,12.9,5.64,0.07,0,-2.87,-0.03,2,5.71,1,0
+-5.78,-0.14,0.05,21.6,3.01,0.82,0.41,-5.78,-0.09,14,4.12,0,0
+-2.66,0.01,0.02,4.5,5.03,0.39,0.29,-2.73,0.01,14,4.96,0,0
+-5.35,-0.02,0.13,20.1,3.08,0.26,0.21,-5.23,-0.01,14,3.24,0,0
+-2.44,-0.02,0.07,10.3,5.96,0.18,0.14,-2.22,-0.01,3,5.99,1,0
+-3.4,0.01,0.04,14.6,4.49,0.12,0.12,-3.48,0.01,14,4.4,0,0
+-6.34,0.01,0.06,11.7,1.57,0.34,0.26,-6.41,0.01,14,1.49,0,0
+-4.8,0.01,0.07,15.2,3.14,0.34,0.32,-4.84,0,14,3.11,0,0
+-0.24,0.12,0.02,4.4,5.41,0.33,0.26,-1.76,0.05,6,5.13,1,0
+0.54,0.14,0.04,22.2,5.62,3.19,2.59,-0.65,0.09,14,5.91,0,0
+-1.33,-0.04,0.01,4.7,7.23,0.22,0.45,-1.06,-0.02,9,7.43,0,0
+-6.38,-0.01,0.06,10,1.84,0.22,0.24,-6.34,0,14,1.9,0,0
+-2.52,-0.11,0.05,18.1,6,1.07,0.26,-2.52,-0.07,14,6.86,0,0
+-5.03,0.01,0.05,13.9,2.87,0.42,0.34,-5.1,0.01,14,2.8,0,0
+-4.43,0,0.05,12.3,3.68,0.45,0.44,-4.41,0,14,3.73,0,0
+-2.33,-0.16,0.05,7.1,6.37,0.46,0.16,-2.33,-0.08,8,7,0,0
+-7.1,-0.01,0.05,17.5,1.1,0.22,0.22,-7.07,0,14,1.17,0,0
+-5.39,0,0.04,13.6,2.63,0.29,0.32,-5.42,0,14,2.62,0,0
+-2.12,-0.05,0.07,31,6.55,0.34,0.11,-1.85,-0.03,10,6.78,0,0
+-2.64,0.03,0.04,16.5,4.78,3.71,3.54,-2.82,0.02,14,5.96,0,0
+2.34,0.17,0.06,16,6.89,1.07,0.28,0.9,0.11,14,6.03,0,1
+-6.42,0.01,0.05,17.8,1.56,0.34,0.2,-6.46,0,14,1.5,0,0
+-6.17,0.01,0.02,4.5,1.79,0.13,0.23,-6.22,0.01,14,1.74,0,0
+-2.7,-0.07,0.09,13,6.08,0.27,0.16,-2.36,-0.02,4,6.21,1,0
+-4.93,-0.06,0.09,19.8,3.84,0.34,0.25,-4.82,-0.04,14,4.31,0,0
+-0.44,0.12,0.05,30.5,5.33,2.87,2.22,-1.38,0.08,14,5.46,0,0
+-1.29,0.02,0.05,23.6,6.35,0.17,0.22,-1.4,0.01,14,6.24,0,0
+-0.93,0.13,0.04,3.8,4.5,0.67,0.25,-2.02,0.09,14,3.77,0,0
+-4.22,-0.05,0.07,19.3,4.54,0.18,0.15,-3.84,-0.02,5,4.64,1,0
+-3.03,-0.29,0.01,3.6,5.75,0.14,0,-3.03,-0.06,2,5.91,1,0
+-4.48,-0.03,0.06,17.3,4.06,0.28,0.17,-4.32,-0.02,14,4.3,0,0
+0.11,0.12,0.08,13.3,5.82,0.42,0.11,-1.28,0.06,7,5.49,1,0
+-0.78,0.08,0.06,20.1,5.73,0.54,0.2,-1.41,0.05,14,5.24,0,0
+-1.83,-0.02,0.08,15.3,6.59,0.22,0.16,-1.61,-0.01,4,6.63,1,0
+-5.88,0,0.02,11.3,2.2,0.34,0.33,-5.88,0,14,2.23,0,0
+-5.24,0.01,0.08,19.4,2.64,0.19,0.21,-5.33,0.01,14,2.55,0,0
+5.78,0.53,0.03,9.2,6.92,0.23,0,0.86,0.11,2,6.69,1,0
+-0.75,0,0.03,10.8,7.34,0,0,-0.75,0,1,7.34,1,0
+-0.2,0.12,0.07,13.1,5.42,3.71,3.02,-1.14,0.08,14,6.03,0,0
+-1.64,0.02,0.02,5.6,5.96,0.25,0.24,-1.76,0.01,14,5.84,0,0
+-2.24,0.05,0.11,22.1,4.81,3.49,3.29,-2.6,0.03,14,6.22,0,0
+-6.55,0,0.06,10.5,1.62,0.07,0.14,-6.53,0,14,1.67,0,0
+-5.95,0.01,0.09,18.2,1.96,0.12,0.26,-6.01,0.01,14,1.88,0,0
+-4.33,-0.07,0.05,7.1,4.42,0.37,0.3,-4.23,-0.04,14,4.89,0,0
+-2.99,0.07,0.03,25.5,3.93,0.66,0.24,-3.46,0.04,14,3.55,0,0
+-3.59,-0.12,0.01,6.1,5.17,0.78,0.21,-3.59,-0.07,10,5.77,0,0
+-1.84,0,0.14,14.9,6.26,0,0,-1.84,0,1,6.26,1,0
+-5.14,-0.07,0.02,5,3.63,0.43,0.27,-5.08,-0.04,14,4.15,0,0
+-2.35,0.01,0.01,4.4,5.57,0.35,0.39,-2.38,0,14,5.56,0,0
+-5.24,-0.01,0.03,9.5,2.92,0.42,0.49,-5.19,-0.01,14,3,0,0
+-4.68,-0.01,0.04,5.2,3.49,0.34,0.34,-4.65,0,14,3.54,0,0
+-4.39,0,0.02,17.6,3.63,3.66,3.68,-4.4,0,14,5.26,0,0
+-3.49,0.01,0.08,25.7,4.16,0.17,0.2,-3.57,0.01,14,4.09,0,0
+-0.3,0.08,0.02,10.5,6.32,0.24,0.37,-1,0.04,10,6.01,0,0
+-2.41,0,0.05,15.6,5.7,0,0,-2.41,0,1,5.7,1,0
+-3.74,-0.03,0.06,23.5,4.78,0.41,0.24,-3.59,-0.02,14,4.99,0,0
+-2.37,-0.02,0.08,17.6,5.9,0.22,0.14,-2.25,-0.02,14,6.06,0,0
+-2.58,0,0.02,4.5,5.42,0.33,0.33,-2.59,0,14,5.43,0,0
+-1.72,0.1,0.03,8.6,4.52,2.69,2.41,-2.46,0.06,14,4.8,0,0
+-5.15,0,0.02,5.9,2.97,0.29,0.3,-5.14,0,14,3,0,0
+-3.61,-0.02,0.07,16.5,4.75,0.29,0.24,-3.51,-0.01,14,4.88,0,0
+-1.33,0,0.01,3.4,6.77,0,0,-1.33,0,1,6.77,1,0
+-1.6,0.01,0.01,2.8,6.17,0.25,0.27,-1.67,0.01,14,6.11,0,0
+-6.1,0,0.08,17.8,1.95,0.22,0.22,-6.12,0,12,1.95,0,0
+-5.96,-0.02,0.08,15.5,2.37,0.27,0.24,-5.88,-0.01,14,2.49,0,0
+-0.86,0,0.02,6.4,7.24,0,0,-0.86,0,1,7.24,1,0
+2.37,0.16,0.11,13.8,7.19,1.02,0.19,1.05,0.1,14,6.37,0,1
+-0.28,0.08,0.04,19.7,6,1.75,1.9,-0.9,0.05,14,6.19,0,0
+-6.28,0.01,0.04,5.6,1.61,0.47,0.43,-6.36,0.01,14,1.54,0,0
+-2.78,-0.15,0.03,8.4,6.01,0.07,0,-2.52,-0.03,2,6.09,1,0
+-3.3,-0.01,0.07,12.2,4.88,0.37,0.32,-3.24,-0.01,14,4.98,0,0
+-6.74,0,0.04,13.5,1.41,0.18,0.16,-6.73,0,14,1.44,0,0
+-6.1,0,0.09,25.8,1.99,0.22,0.18,-6.1,0,14,2.01,0,0
+-7.18,-0.01,0.02,15.9,1.03,0.22,0.24,-7.14,0,14,1.1,0,0
+-0.3,0.07,0.03,5,6.51,0.14,0.11,-1.27,0.02,3,6.45,1,0
+-4.69,-0.05,0.04,11.1,4.03,0.45,0.34,-4.47,-0.03,14,4.37,0,0
+-3.17,0.06,0.08,52.7,3.83,0.44,0.45,-3.6,0.04,14,3.47,0,0
+-4.7,0.01,0.06,11.6,3.24,0.26,0.23,-4.75,0.01,14,3.19,0,0
+-3.48,-0.12,0.06,10.4,5.12,0.95,0.18,-3.48,-0.08,14,6.02,0,0
+-5.2,-0.06,0.03,5.1,3.57,0.4,0.24,-5.09,-0.04,14,4.04,0,0
+-1.89,0.04,0.09,10.7,5.55,0.39,0.2,-2.14,0.02,13,5.34,0,0
+-3.05,0.03,0.1,9.3,4.56,0.17,0.23,-3.23,0.02,14,4.38,0,0
+-1.58,-0.02,0.11,19.9,6.82,0.13,0.07,-1.39,-0.01,6,6.88,1,0
+-5.53,-0.1,0.03,3.6,3.24,0.64,0.24,-5.53,-0.06,14,3.99,0,0
+-6.42,0.01,0.03,13.8,1.52,0.18,0.16,-6.48,0.01,14,1.46,0,0
+0.28,0.12,0.03,34.1,5.93,0.92,0.3,-0.71,0.08,14,5.27,0,0
+-5.35,-0.01,0.04,12,2.87,0.22,0.22,-5.31,0,14,2.93,0,0
+1.37,0.15,0.02,6.4,6.47,0.88,0.37,0.15,0.09,14,5.71,0,0
+-2.9,0,0.07,16.6,5.13,0.28,0.25,-2.9,0,14,5.14,0,0
+1.17,0.14,0.06,27.4,6.12,3.46,2.75,-0.03,0.09,14,6.67,0,0
+-6.38,0.02,0.01,5,1.37,0.41,0.24,-6.51,0.01,14,1.21,0,0
+-4,-0.1,0.02,4.8,4.79,0.25,0.08,-3.79,-0.03,4,4.95,1,0
+-4.83,-0.01,0.02,6,3.44,0.29,0.31,-4.75,-0.01,14,3.56,0,0
+-3.78,-0.18,0.07,12.6,5.01,0.16,0.01,-3.78,-0.05,3,5.21,1,0
+-0.32,0.09,0.04,10.6,6.07,0.61,0.23,-0.98,0.06,14,5.57,0,0
+-4.49,-0.04,0.07,16.1,4.08,3.57,3.92,-4.28,-0.03,14,6.2,0,0
+-6.55,-0.01,0.07,23.6,1.71,0.45,0.44,-6.49,-0.01,14,1.82,0,0
+-1.22,0.14,0.08,13.7,4.12,1.05,0.27,-2.36,0.09,14,3.36,0,0
+-6.96,0,0.03,6.8,1.22,0.29,0.27,-6.93,0,14,1.27,0,0
+-4.85,-0.07,0.04,14.1,3.92,0.38,0.21,-4.77,-0.04,14,4.41,0,0
+-3.81,-0.1,0.02,8.4,4.92,0.81,0.32,-3.81,-0.06,14,5.63,0,0
+-3.13,-0.01,0.05,18.9,4.89,0.6,0.52,-3.09,-0.01,14,4.97,0,0
+-2.36,0.06,0.08,19.5,4.72,0.54,0.24,-2.82,0.03,11,4.46,0,0
+5.89,0.34,0.08,10.5,7.02,0.12,0.31,0.69,0.09,3,6.74,1,0
+-3.95,-0.05,0.07,19.1,4.82,0.46,0.32,-3.75,-0.03,14,5.2,0,0
+-1.49,0.04,0.09,20.8,5.86,0.27,0.26,-1.76,0.03,14,5.61,0,0
+-3.02,0.03,0.06,28.4,4.33,0.53,0.51,-3.21,0.02,14,4.16,0,0
+-4.72,-0.02,0.08,19.6,3.68,3.64,3.8,-4.6,-0.01,14,5.68,0,0
+-2.35,0,0.07,19,5.54,1.6,1.63,-2.35,0,14,5.8,0,0
+-4.08,-0.09,0.06,10.7,4.68,0.52,0.21,-4.08,-0.05,14,5.3,0,0
+-0.79,0.14,0.03,22.4,4.48,0.77,0.36,-1.96,0.09,14,3.71,0,0
+-5.56,0,0.07,9.1,2.45,0.35,0.33,-5.58,0,14,2.45,0,0
+0.7,0.13,0.04,12,6.29,0.86,0.25,-0.31,0.08,14,5.6,0,0
+0.17,0.02,0.07,23.7,7.81,0.05,0.1,-0.12,0.01,3,7.8,1,0
+-4.39,0,0.05,16.3,3.59,0.15,0.23,-4.38,0,14,3.62,0,0
+-5.95,0,0.1,27.1,2.22,0.17,0.2,-5.92,0,14,2.27,0,0
+-3.92,0,0.08,20.6,4.04,0.19,0.21,-3.94,0,14,4.03,0,0
+-6.42,-0.02,0.03,7.8,1.99,0.41,0.31,-6.3,-0.01,14,2.18,0,0
+0.71,0.11,0.02,2.7,6.68,0.6,0.27,-0.11,0.07,14,6.1,0,0
+-6.6,0,0.02,4.1,1.52,0.15,0.21,-6.59,0,14,1.54,0,0
+-1.31,0.04,0.06,13.3,6.15,0.18,0.24,-1.74,0.01,4,6.12,1,0
+-1.13,0.15,0.06,22.5,3.91,0.9,0.22,-2.39,0.1,14,3.09,0,0
+1.74,0.16,0.02,6.9,6.39,0.73,0.26,0.33,0.1,14,5.52,0,0
+-1.86,0.1,0.07,19.8,4.35,1.02,0.24,-2.63,0.06,14,3.79,0,0
+4.15,0.36,0.07,28.5,5.31,0.16,0,-1.51,0.07,2,5.14,1,0
+0.63,0.12,0.01,4.3,6.24,0.74,0.29,-0.36,0.08,14,5.56,0,0
+-6.35,0,0.08,25.5,1.76,0.13,0.16,-6.35,0,14,1.77,0,0
+-4.14,0.01,0.05,16.2,3.66,0.3,0.34,-4.21,0.01,14,3.6,0,0
+-4.61,0.01,0.08,10.4,3.31,0.25,0.29,-4.67,0.01,14,3.25,0,0
+-3.39,-0.02,0.04,17.6,4.99,0.41,0.38,-3.21,-0.01,4,5.05,1,0
+-3.58,0.01,0.05,14.9,4.17,0.31,0.32,-3.62,0,14,4.13,0,0
+-3.75,0.04,0.06,26,3.67,0.43,0.2,-4.03,0.02,13,3.45,0,0
+-1.62,0.09,0.07,23,4.76,0.84,0.32,-2.31,0.06,14,4.25,0,0
+-1.94,0.03,0.06,20.9,5.67,0.33,0.31,-2.1,0.02,14,5.53,0,0
+-1.67,-0.04,0.05,14.4,6.9,0.24,0.24,-1.35,-0.01,4,6.96,1,0
+0.36,0.12,0.03,8.1,6.04,1,0.25,-0.62,0.08,14,5.38,0,0
+-3.51,-0.03,0.11,20.7,4.81,0.45,0.31,-3.37,-0.02,14,5.02,0,0
+-4.12,-0.12,0.05,16.5,4.64,0.74,0.28,-4.12,-0.07,13,5.45,0,0
+-3.41,-0.02,0.06,15.9,4.88,0.31,0.26,-3.29,-0.01,14,5.05,0,0
+0.64,0.09,0.11,16.3,6.97,0.78,0.21,-0.02,0.06,14,6.46,0,0
+1.23,0.18,0.07,13.9,5.43,0.53,0.15,-1.22,0.08,6,5.02,1,0
+0.67,0.1,0.04,8,6.88,0.67,0.27,-0.14,0.06,12,6.42,0,0
+-1.24,-0.17,0.07,27.3,7.42,0.34,0.1,-1.24,-0.06,5,7.79,1,0
+-2.87,0.02,0.05,16.5,4.84,3.56,3.53,-2.96,0.01,14,6.37,0,0
+-1.72,0.02,0.07,19.9,6.11,0.03,0.02,-1.92,0,3,6.09,1,0
+-5.21,-0.01,0.07,33.9,2.94,0.3,0.31,-5.16,-0.01,14,3.02,0,0
+-0.3,0.09,0.06,8.5,6.08,0.14,0.15,-1.61,0.03,3,5.99,1,0
+-2.66,0.04,0.06,19.5,4.63,3.69,3.54,-2.91,0.02,14,6.07,0,0
+-3.09,-0.03,0.04,16.4,5.44,0.46,0.28,-2.92,-0.02,12,5.64,0,0
+0.24,0.17,0.04,12.4,4.91,1.23,0.33,-1.18,0.11,14,4.05,0,0
+-0.3,0.07,0.06,17.5,6.34,0.71,0.23,-0.84,0.05,14,5.9,0,0
+-7.26,-0.02,0.07,25.9,1.11,0.29,0.25,-7.17,-0.01,14,1.27,0,0
+-5.51,-0.01,0.05,12.5,2.69,0.42,0.43,-5.47,0,14,2.77,0,0
+-5.41,-0.04,0.02,3.6,3.25,0.36,0.23,-5.22,-0.03,14,3.54,0,0
+-5.59,0.01,0.01,4.7,2.34,0.31,0.32,-5.65,0.01,14,2.29,0,0
+-1.23,0.11,0.06,30.5,4.78,0.65,0.3,-2.37,0.05,8,4.45,0,0
+-4.46,-0.01,0.1,17.9,3.69,0.52,0.4,-4.41,-0.01,14,3.77,0,0
+-0.15,0.15,0.04,5.6,4.94,0.3,0.05,-2.48,0.04,3,4.8,1,0
+-3.29,0.04,0.08,21.5,3.86,0.42,0.21,-3.56,0.03,14,3.61,0,0
+0.88,0.12,0.07,21.6,6.6,0.86,0.28,-0.07,0.08,14,5.94,0,1
+-4.26,-0.06,0.06,16.7,4.48,0.27,0.32,-4.09,-0.04,14,4.9,0,0
+-3.69,0.01,0.03,7.1,4.22,0.43,0.45,-3.74,0.01,14,4.19,0,0
+-3.31,-0.07,0.05,10.3,5.25,0.59,0.23,-3.2,-0.04,14,5.73,0,0
+-4.2,-0.21,0.09,18.4,4.59,0.64,0.18,-4.2,-0.07,4,4.96,1,0
+-3.07,0.02,0.04,12.4,4.59,0.34,0.2,-3.23,0.02,14,4.44,0,0
+-3.42,-0.04,0.03,13.7,5.14,0.55,0.32,-3.25,-0.02,14,5.4,0,0
+-2.25,0.04,0.13,15.9,5.23,0.44,0.39,-2.48,0.02,14,5.03,0,0
+-6.93,0,0.02,2.6,1.1,0.22,0.26,-6.95,0,14,1.07,0,0
+-3.31,0.03,0.08,24.4,4.24,0.41,0.26,-3.52,0.02,14,4.05,0,0
+-1.74,0.02,0.02,8.9,6.05,0.25,0.34,-1.83,0.01,14,5.96,0,0
+-5.87,0.02,0.02,7.1,1.87,0.25,0.22,-6,0.01,14,1.73,0,0
+-3.93,0,0.04,7.9,4.07,0.3,0.3,-3.93,0,14,4.08,0,0
+-2.41,-0.12,0.04,8.3,6.34,0.45,0.16,-2.38,-0.05,5,6.61,1,0
+-1.34,-0.08,0.07,15.5,7.36,0.11,0.25,-1.08,-0.03,5,7.53,1,0
+-3.96,-0.1,0.03,6.5,4.82,0.1,0.11,-3.8,-0.04,5,5.04,1,0
+-1.58,-0.01,0.06,17.2,6.44,0.41,0.39,-1.54,0,14,6.51,0,0
+-1.57,0.05,0.07,25.8,5.65,0.47,0.3,-1.94,0.03,12,5.41,0,0
+-4.93,-0.02,0.04,6.6,3.35,0.24,0.3,-4.85,-0.01,14,3.47,0,0
+-4.49,-0.01,0.01,2.9,3.73,0.29,0.2,-4.42,-0.01,14,3.83,0,0
+-1.14,-0.04,0.14,28.9,7.32,0.37,0.24,-0.91,-0.02,9,7.48,0,0
+-1.44,0.11,0.06,9.7,4.44,0.91,0.18,-2.35,0.07,14,3.81,0,0
+-6.32,0,0.04,9.6,1.82,0.38,0.42,-6.31,0,14,1.86,0,0
+-7.08,-0.01,0.05,6.2,1.19,0.29,0.3,-7.02,-0.01,14,1.29,0,0
+-4.72,-0.01,0.02,13.2,3.39,0.17,0.16,-4.67,-0.01,14,3.46,0,0
+-4.24,0.01,0.09,17.9,3.69,0.24,0.29,-4.28,0,14,3.67,0,0
+-5.57,0.01,0.02,7.5,2.43,0.15,0.2,-5.61,0,14,2.4,0,0
+0.64,0.2,0.05,14.5,4.51,0.29,0.03,-2.66,0.05,3,4.33,1,0
+-1.41,0.1,0.02,9.1,4.78,2.32,1.78,-2.17,0.06,14,4.82,0,0
+-2.7,0.06,0.04,17.5,4.38,0.61,0.19,-3.1,0.04,14,4.04,0,0
+-2.87,-0.05,0.06,14.5,5.89,0.22,0.16,-2.56,-0.03,8,6.09,0,0
+-0.93,0,0.05,9,7.16,0,0,-0.93,0,1,7.16,1,1
+-2.74,0,0.04,17.6,5.11,4.01,4.05,-2.74,0,14,6.73,0,0
+-3.73,-0.01,0.09,15.6,4.35,2.87,2.93,-3.68,-0.01,14,5.21,0,0
+-3.58,0,0.14,29.7,4.43,0.4,0.37,-3.57,0,14,4.46,0,0
+-1.81,0,0.05,12.9,6.29,0,0,-1.81,0,1,6.29,1,0
+-3.79,-0.03,0.03,6,4.54,0.21,0.22,-3.65,-0.02,14,4.73,0,0
+-7.16,-0.02,0.04,13.8,1.19,0.18,0.24,-7.07,-0.01,14,1.33,0,0
+-1.6,-0.2,0.05,10.6,7.14,0.41,0.07,-1.6,-0.06,3,7.36,1,0
+-2.74,0.08,0.09,15.6,3.93,0.16,0.06,-3.83,0.02,3,3.86,1,0
+-6.44,-0.02,0.14,24.7,1.9,0.29,0.28,-6.36,-0.01,14,2.04,0,0
+-2.76,0,0.04,16,5.21,0.36,0.36,-2.78,0,14,5.21,0,0
+-2.42,0.01,0.03,10.1,5.32,0.32,0.27,-2.45,0,14,5.29,0,0
+-4.16,0,0.02,9,3.95,0,0,-4.16,0,1,3.95,1,0
+-2.58,0.01,0.04,11,5.11,0.23,0.22,-2.64,0.01,14,5.05,0,0
+-7.18,-0.02,0.09,34.5,1.18,0.34,0.41,-7.09,-0.01,14,1.35,0,0
+-3.4,-0.04,0.07,36.1,5.09,0.37,0.25,-3.22,-0.02,14,5.35,0,0
+2.18,0.16,0.14,13.3,6.87,0.08,0,-0.67,0.03,2,6.79,1,0
+-4.03,-0.31,0.01,3.5,4.76,0.14,0,-4.03,-0.06,2,4.93,1,0
+-7.04,0,0.1,20.8,1,0,0.13,-7.06,0,14,0.97,0,0
+-2.23,-0.07,0.03,8.7,6.54,0.13,0.04,-1.81,-0.02,3,6.61,1,0
+-6.97,-0.01,0.06,19.3,1.23,0.29,0.26,-6.93,0,14,1.29,0,0
+-4.05,-0.06,0.03,4.8,4.74,0.27,0.14,-3.66,-0.02,4,4.85,1,0
+-4.5,-0.11,0.05,15.8,4.28,0.69,0.27,-4.5,-0.07,12,4.96,0,0
+0.89,0.13,0.02,10,6.29,1.03,0.14,-0.2,0.08,14,5.58,0,0
+0.65,0.11,0.04,9,6.62,0.43,0.41,-0.18,0.07,14,6.02,0,0
+-0.26,0.11,0.09,37.8,5.57,3.34,2.82,-1.13,0.07,14,6.23,0,0
+-6.73,0,0.03,8.3,1.43,0.47,0.42,-6.7,0,14,1.49,0,0
+-5.76,-0.01,0.04,11.3,2.42,0.47,0.45,-5.73,0,14,2.48,0,0
+-2.61,0.05,0.04,15.8,4.51,2.5,2.55,-2.97,0.03,14,5.05,0,0
+-2.36,0.09,0.06,14.8,4.05,0.69,0.24,-3.04,0.06,14,3.52,0,0
+-2.06,-0.11,0.04,9.4,6.46,0.73,0.25,-2.06,-0.07,14,7.28,0,0
+-5.39,-0.15,0.04,5.9,3.4,0.91,0.14,-5.39,-0.1,13,4.51,0,0
+-4.06,-0.02,0.09,30.3,4.24,0.56,0.46,-3.96,-0.01,14,4.38,0,0
+1.15,0.11,0.12,26.6,7.15,0.36,0.18,-0.2,0.04,5,6.96,1,1
+-4.02,-0.05,0.06,10.7,4.71,0.3,0.22,-3.83,-0.03,14,5.1,0,0
+-3.14,-0.01,0.05,14.9,5.07,0.32,0.3,-3.07,-0.01,14,5.18,0,0
+-3.63,-0.11,0.04,12.9,5.13,0.6,0.16,-3.63,-0.07,12,5.82,0,0
+0.88,0.15,0.03,3.4,5.81,1.2,0.24,-0.42,0.1,14,5.02,0,0
+-5.65,-0.01,0.03,6.8,2.66,0.3,0.46,-5.57,-0.01,14,2.81,0,0
+-3.33,-0.06,0.17,24,5.24,0.53,0.43,-3.19,-0.04,14,5.68,0,0
+-0.32,0.11,0.03,12.1,5.73,0.52,0.3,-1.14,0.07,14,5.14,0,0
+-0.85,-0.11,0.01,4.7,7.85,0.22,0.07,-0.59,-0.03,3,7.97,1,0
+-3.87,0.02,0.03,4.3,3.85,0.45,0.44,-3.99,0.01,14,3.75,0,0
+-3.4,0,0.08,19.5,4.71,0,0,-3.4,0,1,4.71,1,0
+-2.47,0.03,0.1,18,4.94,0.49,0.28,-2.64,0.02,14,4.77,0,0
+-3.11,0,0.08,21.1,4.78,0.72,0.68,-3.1,0,14,4.83,0,0
+-2.67,-0.02,0.04,7.3,5.48,0.18,0.19,-2.56,-0.01,14,5.63,0,0
+5.15,0.37,0.06,14.2,6.28,2.65,1.6,2.17,0.19,8,5.9,0,0
+-1.31,-0.16,0.1,8.6,7.33,0.45,0.07,-1.31,-0.07,6,7.78,1,0
+-3.7,-0.01,0.02,5.7,4.4,3.34,3.48,-3.67,0,14,5.61,0,0
+1.18,0.16,0.01,3.7,6.07,0.9,0.31,-0.14,0.1,14,5.26,0,0
+-3.86,0,0.07,17.2,4.25,0,0,-3.86,0,1,4.25,1,0
+-1.11,0.14,0.05,7.2,3.88,1.15,0.19,-2.29,0.09,14,3.11,0,0
+-2.11,-0.02,0.07,13.8,6.11,0.46,0.46,-2,0,14,6.27,0,0
+-0.41,0.17,0.03,16.2,4.22,0.65,0.14,-2.15,0.09,10,3.57,0,0
+-2.3,-0.06,0.03,6.8,6.33,0.53,0.24,-2.19,-0.04,14,6.79,0,0
+-5.14,0.01,0.03,8.4,2.77,0.38,0.32,-5.21,0.01,14,2.7,0,0
+-5.52,-0.01,0.04,7.1,2.65,0.16,0.21,-5.48,0,14,2.72,0,0
+-3.9,-0.03,0.05,28.7,4.62,0.41,0.22,-3.74,-0.02,14,4.85,0,0
+-1.79,0.09,0.01,3.9,4.61,2.23,1.87,-2.46,0.06,14,4.52,0,0
+-6.3,-0.02,0.02,5.7,2.03,0.39,0.3,-6.22,-0.01,14,2.16,0,0
+-6.29,0.02,0.08,22.7,1.49,0.44,0.32,-6.41,0.01,14,1.35,0,0
+-2.4,-0.01,0.06,11.3,5.67,0.23,0.31,-2.33,-0.01,14,5.78,0,0
+-3.28,-0.16,0.12,15.5,5.48,0.54,0.2,-3.28,-0.08,8,6.12,0,0
+-3.5,-0.05,0.08,23.6,5.2,0.5,0.29,-3.28,-0.03,14,5.54,0,0
+4.09,0.65,0.07,35.7,5.25,0.27,0,-0.29,0.13,2,4.97,1,0
+-6.51,0.01,0.09,14,1.36,0.56,0.41,-6.6,0.01,14,1.27,0,0
+-4.38,0,0.04,7.7,3.64,0.41,0.42,-4.4,0,14,3.63,0,0
+-1.09,0,0.03,5.9,7.01,0,0,-1.09,0,1,7.01,1,0
+-1.5,-0.06,0.04,7.5,7.07,0.55,0.29,-1.32,-0.04,12,7.43,0,0
+-5.09,0.03,0.03,5.7,2.59,0.29,0.15,-5.24,0.02,14,2.43,0,0
+-3.3,-0.07,0.03,12.1,5.48,0.34,0.4,-2.95,-0.02,4,5.63,1,0
+-3.04,-0.08,0.06,11.2,5.62,0.81,0.31,-3.04,-0.05,14,6.24,0,0
+-1.54,0.06,0.05,11.2,5.4,0.46,0.17,-1.99,0.04,14,5.02,0,0
+-4.49,-0.02,0.07,14.7,3.92,0.27,0.26,-4.37,-0.02,14,4.1,0,0
+2.35,0.12,0.08,20.4,7.98,0.06,0,-0.33,0.02,2,7.92,1,0
+-2.73,-0.02,0.08,8.8,5.64,0.37,0.25,-2.61,-0.02,14,5.82,0,0
+-5.54,0.02,0.09,10.5,2.26,0.18,0.2,-5.64,0.01,14,2.16,0,0
+0.65,0.08,0.09,37.6,7.27,0.02,0.04,-0.45,0.02,3,7.19,1,1
+-1.35,0,0.09,16.8,6.45,0.46,0.44,-1.37,0,14,6.44,0,0
+-0.76,0.11,0.06,26.5,5.32,0.76,0.18,-1.57,0.07,14,4.73,0,0
+-4.37,0,0.06,24.3,3.61,0.36,0.33,-4.36,0,14,3.64,0,0
+1.39,0.13,0.1,16.3,6.91,0.99,0.34,0.37,0.08,14,6.24,0,1
+-1.22,0.01,0.03,7.1,6.37,0.28,0.26,-1.31,0.01,14,6.29,0,1
+-3.75,0,0.02,7.2,4.35,0.38,0.35,-3.72,0,14,4.39,0,0
+-4.04,-0.12,0.05,8.2,4.73,0.73,0.19,-4.04,-0.07,12,5.47,0,0
+-3.69,0.01,0.03,7.8,4.24,0.39,0.33,-3.74,0.01,14,4.19,0,0
+-2.81,0,0.04,9.2,4.99,0.37,0.42,-2.82,0,14,5.01,0,0
+-4.29,-0.01,0.1,19.8,3.87,2.7,2.82,-4.24,-0.01,14,5.05,0,0
+-3.6,-0.16,0.03,7.8,5.19,0.28,0.03,-3.6,-0.05,4,5.44,1,0
+-6.85,0,0.03,28.1,1.26,0.29,0.28,-6.85,0,14,1.27,0,0
+-1.47,0.01,0.03,5.2,6.35,0.27,0.25,-1.54,0.01,14,6.28,0,0
+1.12,0.16,0.1,13.1,5.94,1.17,0.28,-0.22,0.1,14,5.12,0,1
+-3.78,0.01,0.06,20.8,4.17,0.28,0.24,-3.83,0,14,4.15,0,0
+1,0.13,0.02,5.7,6.44,0.28,0.27,-1.04,0.04,3,6.33,1,0
+-3.05,-0.05,0.07,15.9,5.73,0.17,0.23,-2.62,-0.02,4,5.82,1,0
+-4.26,0,0.08,14.5,3.82,0.37,0.37,-4.25,0,14,3.84,0,0
+3.31,0.23,0.07,12.8,6.33,0.16,0.04,-0.66,0.06,3,6.11,1,0
+-4.92,-0.12,0.02,6.1,3.86,0.82,0.32,-4.92,-0.07,12,4.63,0,0
+-1.11,-0.06,0.06,20.3,7.43,0.23,0.11,-0.88,-0.03,10,7.71,0,0
+-3.4,-0.02,0.07,28,4.94,0.66,0.48,-3.3,-0.01,14,5.09,0,0
+0.21,0.12,0.12,17.2,5.66,1.36,0.33,-0.77,0.08,14,5.03,0,0
+0.23,0.06,0.13,26.9,7.23,0.23,0.21,-0.35,0.03,7,7.08,1,0
+-2.19,-0.07,0.06,13.1,6.47,0.37,0.28,-2.07,-0.04,13,6.9,0,0
+-3.78,-0.04,0.05,11.2,4.84,0.49,0.45,-3.5,-0.02,6,4.96,1,0
+-3.69,-0.11,0.1,18.5,5.01,0.77,0.21,-3.69,-0.07,14,5.8,0,0
+-4.2,-0.01,0.14,24.7,3.97,0.32,0.42,-4.17,0,14,4.03,0,0
+-6.73,0,0.07,18.9,1.31,0.18,0.26,-6.75,0,14,1.29,0,0
+-5.88,-0.02,0.04,13.3,2.49,0.31,0.18,-5.78,-0.01,14,2.64,0,0
+-5.69,-0.08,0.02,9.1,3.08,0.72,0.27,-5.69,-0.05,14,3.67,0,0
+-1.4,0.15,0.07,12.7,3.77,1.13,0.29,-2.61,0.09,14,2.98,0,0
+-4.18,-0.04,0.06,6.1,4.47,0.29,0.17,-3.98,-0.03,14,4.78,0,0
+-6.4,-0.13,0.04,4.9,2.39,1.01,0.21,-6.4,-0.08,14,3.43,0,0
+-4.46,-0.02,0.03,8.1,3.91,0.41,0.43,-4.34,-0.01,14,4.09,0,0
+0.27,0.1,0.09,15.9,6.48,0.84,0.23,-0.47,0.06,14,5.93,0,0
+-3.74,0.01,0.05,6,4.02,0.55,0.56,-3.8,0.01,14,3.99,0,0
+-5.61,0.04,0.02,9.7,1.86,0.29,0.28,-5.85,0.02,14,1.6,0,0
+1.08,0.2,0.12,20,4.96,1.11,0.17,-0.67,0.13,14,3.96,0,0
+-2.36,0.05,0.06,18.9,4.75,3.69,3.3,-2.71,0.03,14,5.71,0,0
+-5.6,0.04,0.03,6.1,1.87,0.29,0.4,-5.84,0.02,14,1.61,0,0
+1.82,0.18,0.09,18.1,6.22,1.1,0.27,0.3,0.11,14,5.33,0,1
+-4.36,-0.06,0.1,17,4.41,0.6,0.22,-4.21,-0.04,14,4.84,0,0
+3.11,0.2,0.04,14.9,6.97,1.03,0.25,1.38,0.12,14,5.98,0,1
+4.52,0.25,0.08,13,7.05,1.84,0.21,2.22,0.16,14,5.92,0,1
+-5.39,-0.03,0.08,21.6,3.11,0.27,0.24,-5.25,-0.02,14,3.31,0,0
+-6.45,0,0.06,12.3,1.67,0.41,0.34,-6.44,0,14,1.7,0,0
+-6.49,0.02,0.02,9,1.32,0.22,0.23,-6.6,0.01,14,1.19,0,0
+-2.29,0.02,0.07,18,5.33,3.82,3.66,-2.43,0.01,14,6.61,0,0
+0.28,0.09,0.02,4.3,6.56,0.6,0.18,-0.41,0.06,14,6.04,0,0
+-2.96,-0.02,0.04,11.8,5.35,0.34,0.23,-2.85,-0.01,14,5.5,0,0
+0.98,0.14,0.08,20.5,6.25,0.92,0.53,-0.16,0.09,14,5.52,0,1
+-5.55,0.02,0.04,9,2.16,0.26,0.33,-5.7,0.02,14,2,0,0
+-3.15,-0.03,0.02,4,5.32,0.15,0.18,-2.94,-0.01,6,5.4,1,0
+-1.11,0.15,0.02,6.9,3.75,1.3,0.39,-2.36,0.09,14,2.96,0,0
+-3.22,0.02,0.08,16,4.35,0.39,0.32,-3.37,0.02,14,4.21,0,0
+-2.63,-0.04,0.01,5.8,5.91,0.42,0.31,-2.46,-0.02,14,6.17,0,0
+-2.44,0.02,0.03,11,5.17,0.32,0.31,-2.59,0.02,14,5.03,0,0
+-1.18,0.09,0.05,15.2,5.32,0.17,0.1,-2.4,0.02,3,5.25,1,0
+-5.96,0.02,0.03,18.3,1.86,0.21,0.24,-6.06,0.01,14,1.74,0,0
+5.84,0.42,0.02,19.9,6.98,0.19,0,0.43,0.08,2,6.79,1,1
+-2.72,-0.09,0.04,13,5.94,0.6,0.33,-2.72,-0.06,14,6.58,0,0
+-2.35,-0.04,0.08,19.2,6.27,0.2,0.13,-2.14,-0.03,14,6.57,0,0
+-2.44,0.08,0.03,12.8,4.11,0.04,0,-3.73,0.02,2,4.07,1,0
+-5,-0.05,0.08,17.8,3.76,0.48,0.2,-4.8,-0.03,14,4.14,0,0
+0.61,0.13,0.05,12.5,6.18,0.74,0.28,-0.4,0.08,14,5.5,0,0
+-2.19,-0.03,0.06,32.6,6.15,0.22,0.2,-2.02,-0.02,14,6.4,0,0
+-4.25,0.04,0.05,18.8,3.18,0.67,0.46,-4.5,0.02,14,2.96,0,0
+-1.47,0.02,0.12,20.2,6.24,0.02,0.01,-1.76,0.01,3,6.21,1,0
+-2.95,0.02,0.04,4.5,4.89,0.43,0.28,-3.09,0.01,7,4.86,1,0
+0.69,0.1,0.07,18.2,6.74,0.79,0.33,-0.11,0.07,14,6.17,0,1
+-1.51,0.05,0.01,3.6,5.6,0.45,0.37,-1.84,0.03,14,5.31,0,0
+-6.88,0,0.06,9.9,1.16,0.41,0.42,-6.9,0,14,1.15,0,0
+-2.45,-0.01,0.06,11.2,5.61,0.2,0.21,-2.39,-0.01,14,5.7,0,0
+-2.69,0.03,0.03,6.8,4.91,2.46,2.35,-2.85,0.02,14,5.59,0,0
+-2.27,-0.11,0.04,5,6.47,0.37,0.14,-2.25,-0.05,6,6.77,1,0
+-2.54,0.03,0.05,22.7,4.96,0.48,0.33,-2.74,0.02,14,4.78,0,0
+-3.13,0.02,0.08,21.3,4.57,0.41,0.39,-3.27,0.01,14,4.44,0,1
+-2.09,0,0.06,12.2,5.84,0.24,0.23,-2.09,0,14,5.85,0,0
+-0.7,0.02,0.02,12,7.12,0.03,0.08,-0.89,0,3,7.11,1,0
+-4.46,0.03,0.06,11.1,3.13,0.31,0.3,-4.66,0.02,14,2.94,0,0
+0.83,0.18,0.04,7.6,5.01,0.88,0.32,-0.79,0.12,14,4.06,0,0
+-3.15,-0.12,0.1,16.8,5.41,0.95,0.22,-3.15,-0.08,14,6.31,0,0
+-3.7,0.04,0.06,33.1,3.78,0.78,0.72,-3.93,0.02,14,3.59,0,0
+-3.57,0,0.05,18.3,4.54,0,0,-3.57,0,1,4.54,1,0
+-2.55,0.08,0.03,2.9,4.09,0.47,0.26,-3.44,0.03,6,3.91,1,0
+-5.19,0.01,0.12,20.3,2.74,0.22,0.24,-5.25,0.01,14,2.69,0,0
+-2.48,-0.09,0.02,2.7,6.28,0.29,0.05,-2.28,-0.03,5,6.47,1,0
+-0.39,0.11,0.03,7.4,5.59,0.05,0,-2.16,0.02,2,5.53,1,0
+-1.98,-0.02,0.03,9.7,6.43,0.31,0.35,-1.78,-0.01,5,6.51,1,0
+-5.47,0.01,0.03,2.7,2.53,0.38,0.37,-5.5,0,14,2.5,0,0
+-0.67,0.15,0.01,5,4.34,0.99,0.15,-1.94,0.1,14,3.53,0,0
+-4.93,0.02,0.04,27.3,2.89,0.27,0.28,-5.03,0.01,14,2.78,0,0
+-3.18,-0.03,0.03,12.7,5.34,0.01,0,-2.86,-0.01,2,5.35,1,0
+-2.51,0.05,0.11,15.1,4.6,3.13,3.01,-2.87,0.03,14,5.38,0,0
+-1.81,0.04,0.03,4.4,5.55,0.35,0.34,-2.04,0.02,14,5.36,0,0
+-3.01,-0.04,0.08,14.8,5.5,0.47,0.19,-2.82,-0.03,14,5.79,0,0
+-0.48,0.12,0.03,14.2,5.24,2.28,2.78,-1.43,0.08,14,5.68,0,0
+-2.05,-0.18,0.09,17.4,6.72,0.09,0,-1.88,-0.04,2,6.82,1,0
+-2.21,0.02,0.09,23.9,5.5,0.26,0.28,-2.3,0.01,14,5.41,0,1
+-1.51,0.08,0.02,2.9,4.96,3.49,3.21,-2.13,0.05,14,5.98,0,0
+-3.46,0.03,0.03,7.6,4.08,0.43,0.31,-3.66,0.02,14,3.9,0,0
+3.2,0.19,0.12,15.1,7.25,1.24,0.29,1.55,0.12,14,6.33,0,0
+-1.38,0.01,0.13,39.9,6.28,0.48,0.39,-1.46,0.01,14,6.22,0,0
+-6.54,0.01,0.16,11.9,1.42,0.34,0.31,-6.6,0.01,14,1.37,0,0
+-3.67,0.03,0.04,26.5,3.97,0.35,0.3,-3.83,0.02,14,3.83,0,0
+-5.95,0.03,0.02,7.2,1.61,0.47,0.32,-6.16,0.02,14,1.39,0,0
+-3.59,-0.06,0.05,7.4,5.02,0.49,0.22,-3.48,-0.04,14,5.48,0,0
+-0.82,0.12,0.04,7.1,4.78,3.46,2.78,-1.82,0.08,14,5.45,0,0
+-3.13,0.03,0.02,9.6,4.24,0.36,0.18,-3.34,0.02,14,4.05,0,0
+3.23,0.25,0.03,2.4,5.8,1.68,0.3,0.93,0.16,14,4.65,0,0
+-1.91,-0.04,0.04,19.8,6.57,0.3,0.21,-1.7,-0.03,14,6.88,0,0
+-2.72,-0.09,0.03,10.6,6.05,0.31,0.2,-2.45,-0.03,4,6.21,1,0
+-5.98,0.01,0.06,17.2,1.96,0.22,0.32,-6.04,0.01,14,1.91,0,0
+1.29,0.24,0.03,8.9,4.08,1.55,0.24,-1.01,0.15,13,3.01,0,0
+-5.79,0.02,0.09,12.2,2.02,0.12,0.17,-5.9,0.01,14,1.89,0,0
+-1.63,-0.02,0.03,9.2,6.69,0.09,0.15,-1.47,-0.01,4,6.74,1,0
+2.14,0.16,0.04,15.5,6.9,1.72,2.24,0.45,0.08,9,7.16,0,0
+0.02,0.16,0.03,6.5,4.88,0.99,0.34,-1.32,0.1,14,4.05,0,0
+-7.27,-0.01,0.04,11.3,0.99,0.22,0.25,-7.22,-0.01,14,1.1,0,0
+-4.55,0.02,0.2,25.6,3.27,0.28,0.31,-4.64,0.01,14,3.18,0,0
+-4.31,0.03,0.06,16.8,3.15,0.34,0.32,-4.51,0.02,14,2.96,0,0
+-1.97,-0.04,0.02,4.7,6.58,0.15,0.15,-1.73,-0.02,8,6.71,0,0
+-1.89,0.08,0.06,21.9,4.73,3.28,3.12,-2.44,0.05,14,5.55,0,0
+-4.77,-0.11,0.03,4.4,4.02,0.21,0.11,-4.51,-0.03,3,4.14,1,0
+3.61,0.21,0.05,11.5,7.07,2.65,2.91,1.77,0.13,14,7.19,0,0
+-0.57,0.17,0.03,10.2,3.6,1.08,0.37,-2.08,0.11,14,2.67,0,0
+4.21,0.25,0.02,4.2,6.78,1.82,0.22,1.93,0.16,14,5.65,0,1
+-0.55,0.1,0.06,25.1,5.57,0.55,0.26,-1.33,0.07,14,4.99,0,0
+-4.25,-0.01,0.03,10.9,3.89,0.34,0.29,-4.2,-0.01,14,3.96,0,0
+-6.57,0,0.07,18.7,1.5,0.34,0.26,-6.58,0,14,1.5,0,0
+-3.56,-0.01,0.07,14.6,4.5,3.11,3.24,-3.52,-0.01,14,6.03,0,0
+-3.9,0.04,0.09,13.2,3.54,3.7,3.57,-4.14,0.02,14,5.29,0,0
+-2.06,0.09,0.03,5.9,4.43,0.53,0.37,-2.71,0.06,14,3.93,0,0
+-0.77,0,0.02,4.9,7.33,0,0,-0.77,0,1,7.33,1,0
+5.43,0.42,0.08,20.2,6.58,0.19,0,0.03,0.08,2,6.4,1,1
+-1.56,0.1,0.08,22.2,4.55,0.77,0.31,-2.37,0.07,14,3.96,0,0
+-3.18,-0.05,0.15,17.9,5.61,0.32,0.25,-2.72,-0.01,3,5.68,1,1
+-0.87,0.06,0.06,26.7,5.98,3.1,2.97,-1.25,0.04,14,6.78,0,0
+-6.33,0.03,0.04,18.8,1.32,0.41,0.3,-6.5,0.02,14,1.12,0,0
+-4.67,0.01,0.07,7.4,3.26,0.39,0.32,-4.71,0,14,3.23,0,0
+-4.35,0,0.04,16.9,3.8,0.3,0.28,-4.33,0,14,3.83,0,0
+-3.85,0.02,0.07,22,3.9,0.58,0.49,-3.95,0.01,14,3.83,0,0
+-3.49,0.05,0.09,23,3.69,3.26,3.33,-3.83,0.03,14,4.77,0,0
+2.88,0.32,0.02,5.1,4.04,0.15,0,-2.92,0.06,2,3.89,1,0
+-6.18,0.03,0.03,17.1,1.36,0.22,0.33,-6.4,0.02,14,1.1,0,0
+-2.62,-0.07,0.07,29.7,6.09,0.41,0.16,-2.51,-0.04,12,6.51,0,0
+-2.77,-0.11,0.03,13.8,6,0.43,0.13,-2.66,-0.04,5,6.24,1,0
+-1.63,0.04,0.02,3.5,5.77,0.56,0.4,-1.93,0.02,11,5.6,0,0
+-2.65,0.02,0.08,16.4,4.94,0.43,0.39,-2.76,0.01,14,4.84,0,0
+-5.76,0.02,0.03,19.9,2.04,0.22,0.26,-5.87,0.01,14,1.91,0,0
+-3.22,-0.09,0.07,9.4,5.57,0.06,0.02,-2.91,-0.03,3,5.67,1,0
+3.39,0.19,0.02,2.3,7.31,0.09,0,-0.11,0.04,2,7.22,1,0
+0.15,0.14,0.02,7.8,5.4,2.71,2.22,-0.97,0.09,14,5.55,0,0
+-1.88,0.02,0.06,22,5.67,0.56,0.41,-2.02,0.01,14,5.55,0,0
+-4.98,0.03,0.06,19.2,2.66,0.38,0.21,-5.15,0.02,14,2.48,0,0
+0.92,0.14,0.08,23.2,6.21,0.85,0.18,-0.22,0.09,14,5.46,0,0
+-2.68,0.05,0.02,2.9,4.53,0.6,0.3,-3.02,0.03,14,4.24,0,0
+-0.47,0.08,0.03,4.1,6.08,0.55,0.19,-1.11,0.05,13,5.64,0,0
+-3.16,-0.02,0.06,22.8,5.21,0.22,0.25,-3.03,-0.01,9,5.29,0,0
+-3.97,0.01,0.02,18.5,3.98,0.36,0.39,-4.01,0,14,3.96,0,0
+1.26,0.14,0.03,12.9,6.4,0.82,0.22,0.06,0.09,14,5.63,0,0
+-3.87,0.03,0.06,17.9,3.59,0.26,0.15,-4.06,0.02,14,3.41,0,0
+-5.71,0.03,0.04,19,1.97,0.36,0.26,-5.87,0.02,14,1.79,0,0
+-2.49,0.02,0.03,11.5,5.15,0.26,0.21,-2.58,0.01,14,5.05,0,0
+-3.47,-0.03,0.06,16.2,5.07,0.27,0.3,-3.3,-0.02,13,5.27,0,0
+-0.6,0.14,0.02,4.4,4.64,2.87,2.37,-1.76,0.09,14,4.79,0,0
+-3.35,0.05,0.03,22.1,3.91,0.51,0.25,-3.66,0.03,14,3.64,0,0
+-3.2,-0.04,0.09,21.8,5.39,0.34,0.2,-3.01,-0.03,14,5.67,0,0
+0.64,0.16,0.04,12.7,5.41,1.89,1.23,-0.73,0.1,14,4.82,0,0
+-4.57,0.02,0.01,3.1,3.2,0.54,0.41,-4.69,0.01,14,3.08,0,0
+-3.76,0,0.1,16.6,4.25,0.23,0.22,-3.78,0,14,4.24,0,0
+-0.02,0.12,0.02,19.9,5.49,2.46,1.83,-0.99,0.08,14,5.5,0,0
+-2.05,0.09,0.05,12.8,4.39,0.04,0,-3.43,0.02,2,4.35,1,0
+3.53,0.23,0.07,24.5,6.54,1.83,0.2,1.33,0.14,13,5.54,0,1
+-0.64,0.11,0.15,16.8,5.22,2.75,2.05,-1.54,0.07,14,5.18,0,0
+-2.75,-0.06,0.02,3.1,6.01,0.23,0.14,-2.5,-0.03,7,6.21,1,0
+1.39,0.16,0.02,12.7,6.14,0.74,0.19,-0.11,0.1,12,5.4,0,0
+-3.55,0.04,0.03,22.6,3.9,0.58,0.36,-3.78,0.02,14,3.7,0,0
+-2.54,0.04,0.05,20.8,4.93,0.43,0.35,-2.77,0.02,14,4.73,0,0
+-3.51,0,0.05,9.1,4.5,0.19,0.21,-3.5,0,14,4.52,0,0
+-6.09,0.01,0.08,14.3,1.94,0.54,0.43,-6.12,0,14,1.91,0,0
+-1.85,0.01,0.04,11.2,5.98,0.35,0.32,-1.92,0.01,14,5.92,0,0
+-6.12,0.02,0.04,10.8,1.66,0.59,0.38,-6.24,0.01,14,1.54,0,0
+2.1,0.18,0.02,8.5,6.38,3.01,2.22,0.56,0.11,14,6.18,0,0
+1.8,0.15,0.03,11.6,6.65,0.85,0.33,0.56,0.09,14,5.86,0,1
+2.5,0.18,0.06,8.6,6.76,0.29,0.04,-0.25,0.06,4,6.51,1,1
+-1.06,0.11,0.04,18,4.81,0.84,0.24,-2.01,0.07,13,4.23,0,0
+-2.17,-0.02,0.09,22.1,6.13,0.32,0.3,-2.07,-0.01,11,6.22,0,0
+1.45,0.15,0.08,29.7,6.45,1.97,2.59,-0.04,0.08,10,6.97,0,0
+-2.4,0.03,0.09,23.1,5.12,0.24,0.16,-2.57,0.02,14,4.94,0,0
+-4.43,0.02,0.02,7.9,3.41,0.47,0.42,-4.54,0.01,12,3.34,0,0
+-0.97,0.16,0.09,33.1,3.87,0.79,0.33,-2.32,0.1,14,3.01,0,0
+-2.52,-0.03,0.05,15.6,5.81,0.15,0.31,-2.35,-0.02,14,6.05,0,0
+3.94,0.24,0.01,6.2,6.78,1.58,0.29,1.77,0.15,14,5.66,0,0
+-1.27,0.07,0.04,8.4,5.5,0.48,0.45,-1.79,0.05,14,5.08,0,0
+-2.61,0.07,0.08,15.1,4.15,2.8,2.39,-3.11,0.05,14,4.66,0,0
+-1.6,0.06,0.04,9.5,5.18,0.49,0.17,-2.02,0.04,14,4.82,0,0
+-6.63,0.01,0.05,8.5,1.28,0.41,0.37,-6.7,0.01,14,1.21,0,0
+-3.74,-0.05,0.04,13.2,4.99,0.36,0.31,-3.5,-0.03,12,5.28,0,0
+-3.54,0.03,0.04,9.4,4.05,0.13,0.16,-3.71,0.02,14,3.88,0,0
+-2.35,0.07,0.07,23.3,4.51,2.52,2.08,-2.83,0.04,14,4.88,0,0
+-3.31,-0.26,0.05,32.5,5.48,0.12,0,-3.31,-0.05,2,5.62,1,0
+-2.78,0.03,0.04,8,4.64,0.52,0.31,-2.95,0.02,14,4.48,0,0
+-3.48,-0.22,0.02,3.1,5.31,0.44,0.11,-3.48,-0.06,3,5.56,1,0
+-6.79,0.01,0.05,16.8,1.23,0.22,0.18,-6.82,0,14,1.19,0,0
+-2.69,-0.01,0.02,7.9,5.5,0.22,0.2,-2.62,-0.01,14,5.6,0,0
+-4.5,-0.01,0.02,4.2,3.53,0.22,0.27,-4.45,-0.01,14,3.61,0,0
+-5.11,0.02,0.13,18.2,2.67,0.34,0.28,-5.22,0.01,14,2.56,0,0
+-0.39,0.12,0.06,14.3,5.37,0.73,0.26,-1.33,0.08,14,4.72,0,0
+-4.06,-0.08,0.03,4.8,4.72,0.39,0.19,-4,-0.04,9,5.09,0,0
+-3.15,-0.02,0.04,12.1,5.15,0.33,0.33,-3.06,-0.01,14,5.27,0,0
+-2.72,0,0.06,14.3,5.28,0.33,0.34,-2.74,0,14,5.28,0,0
+-3.18,0.03,0.03,11.7,4.34,0.51,0.54,-3.37,0.02,14,4.17,0,0
+0.43,0.09,0.06,18.5,6.66,1.77,1.93,-0.39,0.05,11,6.84,0,0
+-1.94,-0.02,0.07,14.2,6.38,0.44,0.28,-1.83,-0.01,13,6.52,0,0
+-1.42,0,0.07,14.4,6.68,0,0,-1.42,0,1,6.68,1,1
+-3.08,0.02,0.02,5.4,4.45,0.69,0.57,-3.23,0.02,14,4.32,0,0
+-5.15,0.03,0.04,15.2,2.54,0.35,0.27,-5.31,0.02,14,2.38,0,0
+-2.86,0.02,0.04,5.5,4.79,3.44,3.31,-2.99,0.01,14,5.81,0,0
+-3.63,0.02,0.04,19.8,4.14,0.52,0.38,-3.74,0.01,14,4.05,0,0
+-0.62,0.05,0.07,16.1,6.44,0.49,0.15,-0.98,0.03,14,6.12,0,0
+-6.3,0.03,0.03,3.4,1.36,0.41,0.31,-6.47,0.02,14,1.17,0,0
+-4.06,0.03,0.05,13.8,3.47,0.37,0.25,-4.25,0.02,14,3.29,0,0
+-3.7,-0.01,0.02,13.3,4.3,0.36,0.38,-3.65,-0.01,14,4.38,0,0
+-4.8,-0.09,0.02,7.4,3.98,0.81,0.34,-4.8,-0.06,13,4.62,0,0
+-2.2,0.04,0.08,13.2,5.14,0.57,0.37,-2.45,0.02,14,4.91,0,0
+1.47,0.24,0.01,3.7,4.24,1.24,0.18,-1.07,0.14,11,3.29,0,0
+-2.2,0.01,0.06,6.7,5.51,3.9,3.78,-2.28,0.01,14,6.9,0,0
+0.39,0.18,0.05,11.7,4.61,0.82,0.33,-1.21,0.12,14,3.67,0,0
+-5.36,-0.01,0.05,11.2,2.87,0.25,0.28,-5.31,-0.01,14,2.94,0,0
+-3.15,-0.01,0.06,11.4,5.07,0.24,0.25,-3.09,0,8,5.12,0,0
+0.22,0.18,0.05,17.5,4.6,1.44,0.4,-1.32,0.11,14,3.72,0,0
+-3.68,0.01,0.02,10.6,4.21,0.19,0.18,-3.75,0.01,14,4.14,0,0
+-5.52,-0.05,0.06,20.5,3.26,0.33,0.43,-5.33,-0.03,14,3.66,0,0
+-1.86,0.12,0.02,5.4,3.88,0.91,0.35,-2.82,0.08,14,3.21,0,0
+-3.3,-0.08,0.03,16.4,5.35,0.9,0.31,-3.3,-0.05,14,5.97,0,0
+-1.27,0.1,0.02,7.2,4.87,0.8,0.2,-2.06,0.07,14,4.29,0,0
+-5.43,0.05,0.04,6,1.81,0.47,0.25,-5.77,0.03,14,1.46,0,0
+3.3,0.21,0.05,26.8,6.85,1.3,0.22,1.44,0.13,14,5.84,0,1
+-2.44,0.02,0.02,2.8,5.19,0.34,0.29,-2.58,0.01,14,5.05,0,0
+-5.6,0.02,0.05,9.9,2.26,0.37,0.28,-5.69,0.01,14,2.16,0,0
+-3.04,0.06,0.04,10.1,3.96,3.25,2.95,-3.45,0.04,14,5.09,0,0
+-4.69,0.05,0.05,15.4,2.34,0.51,0.32,-5,0.03,14,2.04,0,0
+4.21,0.23,0.04,13.3,7.19,1.47,0.25,2.11,0.15,14,6.12,0,1
+-3.25,-0.04,0.06,23.5,5.33,0.49,0.21,-3.07,-0.02,14,5.6,0,0
+-0.05,0.14,0.06,15,5.34,1.04,0.36,-1.16,0.09,14,4.62,0,0
+-5.91,0.03,0.01,7.4,1.67,0.24,0.29,-6.11,0.02,14,1.46,0,0
+-0.42,0.05,0.09,17.8,6.75,0.29,0.17,-0.88,0.03,8,6.59,0,0
+-4.4,-0.05,0.08,29.9,4.38,0.44,0.39,-4.16,-0.03,13,4.71,0,0
+-2.33,-0.03,0.04,7.8,6.2,0.16,0.15,-2.05,-0.01,4,6.25,1,0
+0.15,0.12,0.02,4.8,5.61,3.63,2.95,-0.82,0.08,14,6.18,0,0
+-1.92,0.07,0.02,4,4.98,0.6,0.44,-2.76,0.02,4,4.92,1,0
+-4.38,0.03,0.06,18.7,3.22,0.94,0.76,-4.54,0.02,14,3.1,0,0
+-4.56,0,0.04,9.3,3.4,0.22,0.27,-4.58,0,14,3.4,0,0
+-1.27,0.1,0.07,13.3,4.89,0.8,0.22,-2.05,0.06,14,4.31,0,0
+-4.74,0,0.02,4.4,3.38,0.23,0.29,-4.74,0,14,3.4,0,0
+4.53,0.27,0.09,15.8,6.41,0.89,0.13,1.05,0.14,8,5.64,0,1
+-0.67,0.15,0.02,4,4.31,1.1,0.14,-1.95,0.1,14,3.5,0,0
+0.29,0.18,0.06,28.8,4.69,1.05,0.23,-1.25,0.11,14,3.77,0,0
+3.3,0.21,0.03,6.3,6.88,1.56,0.38,1.45,0.13,14,5.9,0,1
+-0.67,-0.01,0.06,12.9,7.48,0.3,0.23,-0.57,-0.01,7,7.54,1,0
+-4.23,-0.06,0.05,13.1,4.51,0.4,0.21,-4.06,-0.04,14,4.92,0,0
+-6.88,0,0.03,2.5,1.27,0.18,0.27,-6.87,0,14,1.31,0,0
+-3.42,-0.03,0.17,25,5.04,0.28,0.15,-3.26,-0.02,14,5.27,0,0
+-3.26,-0.05,0.11,18.6,5.36,0.52,0.26,-3.05,-0.03,14,5.7,0,0
+-4.53,0.02,0.01,5.1,3.19,0.36,0.41,-4.67,0.02,14,3.04,0,0
+-2.42,-0.02,0.04,21.4,5.94,0.16,0.14,-2.31,-0.01,13,6.07,0,0
+-3.52,-0.01,0.03,3.8,4.77,0.28,0.28,-3.44,-0.01,14,4.88,0,0
+-3.63,0.03,0.07,15.1,3.9,0.41,0.32,-3.84,0.02,14,3.7,0,0
+-2.21,-0.11,0.01,4.9,6.55,0.11,0.08,-2.06,-0.04,4,6.73,1,0
+-3.49,-0.05,0.01,4,5.25,0.33,0.2,-3.26,-0.03,14,5.6,0,0
+1.65,0.16,0.06,16.2,6.52,0.7,0.35,0.06,0.09,10,5.93,0,0
+-3.13,-0.02,0.08,21.6,5.27,0.01,0,-2.9,0,2,5.28,1,0
+-1.29,0.11,0.04,8.9,4.74,1.95,1.47,-2.13,0.07,14,4.47,0,0
+-3.09,-0.03,0.08,18.6,5.27,0.35,0.15,-2.96,-0.02,14,5.46,0,0
+-2.57,-0.14,0.04,7.8,6.19,0.25,0.22,-2.57,-0.06,5,6.51,1,0
+-3.52,-0.05,0.11,11.2,5.16,0.56,0.4,-3.3,-0.03,14,5.5,0,0
+-3.29,0.04,0.07,24.7,4.18,0.44,0.35,-3.52,0.02,14,3.97,0,0
+-3.73,-0.04,0.04,12.9,4.77,0.37,0.25,-3.54,-0.03,14,5.07,0,0
+-4.65,0.04,0.01,4.3,2.7,0.29,0.2,-4.94,0.03,14,2.41,0,0
+-3.32,0.04,0.05,7.1,3.96,0.31,0.26,-3.56,0.02,14,3.75,0,0
+-3.9,-0.06,0.03,5,4.78,0.6,0.25,-3.72,-0.04,14,5.18,0,0
+2.03,0.18,0.05,11.2,6.37,0.11,0.19,-0.88,0.05,3,6.22,1,0
+-2.29,-0.12,0.02,12.7,6.45,0.38,0.08,-2.29,-0.05,6,6.78,1,0
+-2.19,0.1,0.03,6.1,4.06,2.49,2.68,-2.93,0.06,14,4.55,0,0
+-5.31,0.01,0.04,25.9,2.57,0.29,0.24,-5.39,0.01,14,2.5,0,0
+2.99,0.18,0.02,4.7,7.14,0.86,0.25,1.14,0.11,11,6.38,0,0
+-3.42,0,0.02,16.5,4.69,0,0,-3.42,0,2,4.69,1,0
+6.2,0.38,0.08,9.3,7.33,0.48,0.24,1.75,0.13,4,6.85,1,1
+-2.69,0.05,0.17,28.6,4.55,0.36,0.29,-3.02,0.03,14,4.25,0,0
+-4.8,0.01,0.03,9.9,3.03,0.22,0.25,-4.88,0.01,14,2.95,0,0
+0.76,0.14,0.06,11.9,5.97,1.05,0.25,-0.42,0.09,14,5.22,0,0
+-2.11,0.08,0.06,10.3,4.48,0.82,0.24,-2.72,0.05,14,4,0,0
+-2.23,0.08,0.06,14,4.4,0.56,0.36,-2.81,0.05,14,3.94,0,0
+-0.58,0.07,0.04,13.3,6.16,0.72,0.23,-1.08,0.04,14,5.75,0,0
+-5.07,-0.07,0.04,13.9,3.72,0.15,0.04,-4.69,-0.02,3,3.8,1,0
+-5.08,0.03,0.01,2.4,2.56,0.44,0.34,-5.25,0.02,14,2.4,0,0
+-3.79,0.02,0.04,8.1,4.03,0.34,0.26,-3.9,0.01,14,3.93,0,0
+0.27,0.16,0.03,22.2,5.19,0.07,0,-2.4,0.03,2,5.12,1,0
+0.73,0.15,0.02,7.3,5.78,2.61,1.82,-0.49,0.09,14,5.67,0,0
+-4.22,-0.06,0.06,8.8,4.56,0.39,0.25,-4.05,-0.04,12,4.92,0,0
+-6.8,0.01,0.02,6.4,1.1,0.22,0.28,-6.88,0.01,14,1,0,0
+-1.41,-0.08,0.03,7.5,7.29,0.03,0.14,-1.15,-0.03,5,7.45,1,0
+1.28,0.15,0.04,21.8,6.04,2.88,3.01,0.01,0.1,14,6.55,0,0
+-5.16,0.02,0.05,16.1,2.58,0.22,0.19,-5.3,0.01,14,2.44,0,0
+-2.45,0.1,0.07,16.8,3.76,1.08,0.34,-3.21,0.06,14,3.21,0,0
+-5.05,0.03,0.04,11.1,2.63,0.41,0.32,-5.21,0.02,14,2.47,0,0
+-3.42,-0.03,0.03,13.7,5.05,0.49,0.38,-3.27,-0.02,14,5.26,0,0
+-3.16,0,0.11,29.5,4.72,0.22,0.2,-3.18,0,14,4.7,0,0
+-4.23,0.01,0.03,5.7,3.66,0.46,0.37,-4.31,0.01,14,3.6,0,0
+-4.29,-0.03,0.06,30.4,4.23,0.27,0.21,-4.13,-0.02,14,4.45,0,0
+-4.76,-0.03,0.15,20.9,3.82,0.33,0.2,-4.59,-0.02,14,4.07,0,0
+-4.37,-0.02,0.02,11.9,4.03,0.31,0.19,-4.25,-0.01,14,4.2,0,0
+2.74,0.29,0.04,8.2,4.06,0.48,0.06,-2.57,0.08,3,3.8,1,0
+-1.57,0.03,0.06,24.4,5.99,0.52,0.42,-1.74,0.02,14,5.86,0,1
+-6.65,0.02,0.08,13,1.15,0.22,0.22,-6.77,0.01,14,1,0,0
+-4.77,0.02,0.07,4.9,2.82,0.43,0.31,-4.87,0.01,14,2.73,0,0
+-0.05,0.11,0.11,13,5.93,0.95,0.2,-0.9,0.07,14,5.33,0,0
+-5.43,0.05,0.08,17.4,1.91,0.69,0.48,-5.73,0.03,14,1.61,0,0
+-0.33,-0.01,0.07,7.8,7.71,0.33,0.2,-0.24,-0.01,10,7.79,0,0
+4.5,0.25,0.06,31.9,7.04,0.12,0,-0.2,0.05,2,6.92,1,0
+-2.69,0.05,0.11,19.7,4.51,0.08,0.06,-3.31,0.02,4,4.44,1,0
+-2.41,-0.13,0.02,7.9,6.37,0.06,0,-2.1,-0.03,2,6.43,1,0
+0.98,0.23,0.06,12.5,4.04,1.82,0.3,-1.11,0.15,14,2.97,0,0
+-5.76,0.01,0.05,11.3,2.14,0.29,0.34,-5.83,0.01,14,2.07,0,0
+-1.29,0.02,0.08,36.9,6.35,0.18,0.24,-1.38,0.01,14,6.26,0,0
+-4.84,0.03,0.13,22.6,2.75,0.53,0.42,-5.02,0.02,14,2.58,0,0
+3.01,0.28,0.03,10.7,4.58,0.38,0.28,-1.74,0.09,4,4.22,1,0
+-3.21,0,0.05,15.5,4.91,0,0,-3.21,0,1,4.91,1,0
+-3.31,-0.05,0.08,15.5,5.44,0.33,0.27,-3.07,-0.03,12,5.75,0,0
+-0.58,0.08,0.05,8,5.96,0.5,0.33,-1.19,0.05,14,5.49,0,0
+1.65,0.17,0.02,3.6,6.14,1.09,0.48,0.17,0.11,14,5.27,0,0
+-1.01,0.07,0.04,13.4,5.86,2.06,2.13,-1.49,0.04,13,6.3,0,0
+-3.18,0,0.03,10.2,4.9,0.42,0.34,-3.18,0,14,4.91,0,1
+-0.8,0.11,0.1,41.6,5.13,3.38,2.87,-1.64,0.07,14,5.57,0,0
+1.26,0.12,0.02,8,6.87,0.76,0.27,0.28,0.08,14,6.19,0,0
+-3.1,0.05,0.02,8.6,4.21,0.09,0.14,-3.65,0.02,4,4.14,1,0
+-3.29,-0.07,0.11,11.1,5.5,0.04,0.02,-2.89,-0.02,3,5.57,1,0
+-1.62,0.1,0.13,20.6,4.48,0.73,0.31,-2.43,0.07,14,3.89,0,0
+-4.44,-0.03,0.02,6.7,4.06,0.21,0.23,-4.3,-0.02,14,4.25,0,0
+-1.43,0.04,0.03,6.9,5.74,3.65,3.39,-1.7,0.03,14,6.78,0,0
+-1.45,0.01,0.08,26.2,6.35,0.31,0.3,-1.48,0,14,6.33,0,0
+-4.56,0.04,0.04,10.8,2.96,0.39,0.16,-4.78,0.02,14,2.74,0,0
+-1.34,0.01,0.13,28.2,6.4,0.34,0.28,-1.39,0.01,14,6.36,0,1
+-2.53,0.05,0.06,14,4.66,0.47,0.18,-2.88,0.03,14,4.35,0,0
+0.6,0.16,0.04,5.5,5.36,0.88,0.23,-1.15,0.09,9,4.82,0,0
+-2,0.02,0.02,4.2,5.63,0.29,0.19,-2.1,0.01,14,5.54,0,0
+-3.27,0.04,0.06,18.4,4.05,0.29,0.29,-3.5,0.02,14,3.84,0,0
+1.4,0.16,0.03,10.7,6.11,1.41,0.31,-0.06,0.1,13,5.35,0,0
+2.94,0.23,0.04,5.9,6.01,1.54,0.33,0.86,0.14,14,4.94,0,0
+-4.95,0.01,0.01,2.9,2.92,0.22,0.27,-5.03,0.01,14,2.85,0,0
+-3.38,-0.02,0.04,9,4.99,0.3,0.24,-3.26,-0.01,14,5.15,0,0
+-4.2,0.03,0.05,27.3,3.36,0.41,0.32,-4.41,0.02,14,3.17,0,0
+-2.04,-0.07,0.03,18.4,6.61,0.68,0.27,-1.93,-0.04,12,7.04,0,0
+-4.42,-0.19,0.02,2.6,4.37,0.67,0.23,-4.42,-0.06,4,4.71,1,0
+-5.22,0.05,0.12,20.9,2.1,0.53,0.23,-5.52,0.03,14,1.79,0,0
+3.76,0.22,0.02,3.1,7.04,0.71,0.18,1.48,0.13,11,6.16,0,0
+-4.23,-0.04,0.02,7.6,4.42,0.47,0.25,-4.04,-0.03,14,4.71,0,0
+0.76,0.2,0.09,23,4.47,1.47,0.2,-1.06,0.13,14,3.46,0,0
+-0.05,0.12,0.08,13.5,5.74,0.76,0.46,-1.07,0.07,12,5.19,0,0
+-2.99,0.02,0.03,9.2,4.65,3.24,3.16,-3.12,0.01,14,5.96,0,0
+-5,0.02,0.03,4.2,2.72,0.39,0.37,-5.15,0.02,14,2.58,0,0
+1.79,0.22,0.03,13.8,5.08,0.1,0,-2.27,0.04,2,4.98,1,0
+4,0.22,0.07,22.3,7.16,1.51,0.29,1.98,0.14,14,6.12,0,1
+0.46,0.12,0.02,6.8,5.85,3.84,3.17,-0.53,0.08,14,6.68,0,0
+-5.83,0.02,0.03,9.1,1.88,0.41,0.29,-5.98,0.01,14,1.72,0,0
+0.91,0.08,0.07,10.5,7.5,0.04,0,-0.32,0.02,2,7.46,1,0
+-5.05,-0.07,0.06,13.6,3.71,0.62,0.25,-4.97,-0.04,14,4.21,0,0
+0.34,0.11,0.03,9.5,6.25,0.83,0.24,-0.67,0.06,11,5.77,0,0
+-2.54,0.02,0.05,34.7,4.96,3.36,3.16,-2.7,0.02,14,5.87,0,0
+-1.39,0.1,0.04,13.1,4.65,2.18,1.68,-2.2,0.07,14,4.45,0,0
+-2.22,0.06,0.09,13,4.87,0.56,0.28,-2.62,0.04,14,4.53,0,0
+-4.9,0.01,0.06,16,2.89,0.19,0.28,-4.99,0.01,14,2.82,0,0
+-6.07,0.01,0.13,19.7,1.8,0.33,0.32,-6.16,0.01,14,1.72,0,0
+-4.87,-0.09,0.04,9.6,3.91,0.23,0.23,-4.87,-0.05,11,4.43,0,0
+-4.48,0.03,0.05,17.1,2.99,0.42,0.32,-4.7,0.02,14,2.79,0,0
+-0.99,0.02,0.06,5.1,6.72,0.19,0.15,-1.24,0.01,4,6.69,1,0
+2.74,0.17,0.08,13.6,7.24,1.3,0.27,1.29,0.11,14,6.39,0,1
+-4.78,0.03,0.01,7.3,2.79,0.41,0.38,-4.97,0.02,14,2.61,0,0
+-0.65,0.11,0.03,5.8,5.3,2.97,2.43,-1.49,0.07,14,5.63,0,0
+-0.63,0.03,0.01,6.2,6.61,0.42,0.3,-0.85,0.02,14,6.42,0,0
+-6.57,0.02,0.07,29.3,1.22,0.22,0.25,-6.69,0.01,14,1.07,0,0
+-6,0.03,0.1,24.5,1.67,0.47,0.24,-6.17,0.02,14,1.47,0,0
+-4.82,0.02,0.06,9,2.95,0.46,0.32,-4.94,0.01,14,2.83,0,0
+-5.67,0.04,0.05,9.5,1.71,0.34,0.2,-5.94,0.03,14,1.4,0,0
+0.79,0.09,0.06,15.8,7.1,0.46,0.42,0.11,0.06,14,6.6,0,1
+-4.16,0,0.09,20.1,3.95,2.51,2.51,-4.16,0,14,4.55,0,0
+-6.02,0.01,0.03,10.2,1.87,0.25,0.32,-6.09,0.01,14,1.8,0,0
+-6.94,0.01,0.07,26,1.08,0.22,0.31,-6.97,0,14,1.05,0,0
+-4.53,0.03,0.02,9.1,3.03,0.22,0.21,-4.72,0.02,14,2.84,0,0
+-1.92,0.03,0.05,27.9,5.47,0.28,0.26,-2.14,0.02,14,5.26,0,0
+-4.64,0.02,0.02,3.9,3.2,0.41,0.3,-4.74,0.01,14,3.11,0,0
+-5.26,0.03,0.04,11.1,2.28,0.44,0.29,-5.46,0.02,14,2.07,0,0
+-3.74,-0.05,0.07,25.9,5.01,0.31,0.18,-3.51,-0.03,14,5.35,0,0
+1.56,0.15,0.04,18.7,6.5,0.83,0.3,0.28,0.1,14,5.69,0,0
+-5.44,-0.09,0.04,17.5,3.34,0.75,0.18,-5.44,-0.06,14,4.04,0,0
+0.5,0.16,0.04,7.6,5.29,2.55,3.34,-0.84,0.1,14,5.78,0,0
+-6.54,0.02,0.04,6.4,1.19,0.22,0.27,-6.68,0.02,14,1,0,0
+-2.14,0.04,0.06,24.7,5.17,0.47,0.35,-2.41,0.03,14,4.94,0,0
+-1.42,0.14,0.08,19.4,3.89,1.19,0.25,-2.57,0.09,14,3.13,0,0
+-3.37,0.04,0.04,9.9,4.05,0.36,0.3,-3.62,0.02,14,3.82,0,0
+0.87,0.19,0.04,11.9,4.93,1.17,0.29,-0.81,0.12,14,3.97,0,0
+-2.87,0.04,0.02,2.6,4.52,0.35,0.21,-3.13,0.03,14,4.28,0,0
+-5.89,0,0.06,8,2.13,0.23,0.28,-5.91,0,14,2.11,0,0
+0.91,0.2,0.03,8.6,4.71,1.08,0.29,-0.88,0.13,14,3.7,0,0
+1.45,0.18,0.08,21.1,5.76,1.27,0.23,-0.11,0.11,14,4.85,0,0
+-2.96,0.06,0.04,13.4,4.1,0.48,0.34,-3.38,0.04,13,3.77,0,0
+-4.49,0.04,0.06,6.5,2.9,0.46,0.45,-4.74,0.03,14,2.66,0,0
+-3.62,0.03,0.07,13.3,3.76,0.56,0.4,-3.84,0.02,14,3.57,0,0
+-0.39,0.07,0.04,4.8,6.19,2.32,1.77,-0.9,0.05,14,6.24,0,0
+3.18,0.21,0.08,19.1,6.77,1.68,0.26,1.33,0.13,14,5.79,0,1
+-3.59,-0.01,0.06,16.9,4.66,0.16,0.2,-3.53,-0.01,11,4.71,0,1
+-3.06,0.03,0.02,6.9,4.44,0.5,0.4,-3.28,0.02,14,4.24,0,0
+-2.68,0.06,0.05,15.6,4.28,0.39,0.28,-3.12,0.04,14,3.92,0,0
+-0.37,0.1,0.05,15.4,5.6,2.42,1.78,-1.16,0.07,14,5.49,0,0
+1.55,0.16,0.09,22.2,6.41,1.01,0.3,0.23,0.1,14,5.6,0,1
+-3.16,0.02,0.04,14.8,4.64,2.8,2.74,-3.25,0.01,14,5.67,0,0
+-6.41,-0.01,0.05,13.4,1.78,0.25,0.22,-6.38,0,14,1.84,0,0
+-5.74,0.03,0.09,21,1.91,0.41,0.2,-5.91,0.02,14,1.72,0,0
+-4.78,0.01,0.02,3.2,3.06,0.53,0.48,-4.87,0.01,14,3.01,0,0
+-2.98,0.02,0.07,21.2,4.61,0.19,0.25,-3.11,0.01,14,4.49,0,0
+1.23,0.17,0.03,11.3,5.75,1.13,0.37,-0.25,0.11,14,4.87,0,0
+-0.6,0.12,0.06,17.5,5.15,0.73,0.22,-1.56,0.08,14,4.49,0,0
+-2.28,-0.04,0.04,8.6,6.39,0.05,0.06,-1.94,-0.02,5,6.48,1,0
+-2.45,0.03,0.05,10.5,5.04,2.8,2.6,-2.68,0.02,13,5.62,0,0
+1.25,0.14,0.07,27.6,6.47,1.13,0.44,0.08,0.09,14,5.73,0,0
+0.68,0.18,0.11,19.3,5.11,0.22,0.15,-1.97,0.06,4,4.87,1,0
+-4.51,0.02,0.03,8.3,3.14,0.25,0.21,-4.66,0.02,14,2.98,0,0
+-2.16,0.08,0.11,19.9,4.51,0.27,0.24,-3.09,0.03,5,4.37,1,0
+2.71,0.22,0.09,16.8,5.86,1.3,0.39,0.66,0.14,14,4.77,0,1
+-2.92,0.03,0.05,14.5,4.62,2.96,2.93,-3.09,0.02,14,5.62,0,0
+-1.99,0.06,0.07,20.3,4.98,3.43,3.34,-2.4,0.04,14,5.96,0,0
+-1.23,0.11,0.1,24.9,4.69,0.86,0.3,-2.11,0.07,14,4.08,0,0
+-4.43,-0.04,0.06,14.8,4.14,0.47,0.2,-4.26,-0.02,14,4.39,0,0
+-4.54,0.03,0.07,18.4,3.06,0.6,0.4,-4.71,0.02,14,2.9,0,0
+-2.63,-0.01,0.03,19.1,5.54,0.3,0.27,-2.56,-0.01,14,5.63,0,0
+-5.61,0.03,0.04,18.1,2.01,0.36,0.31,-5.78,0.02,14,1.83,0,0
+2.77,0.23,0.03,15.2,5.67,1.86,0.32,0.61,0.15,14,4.58,0,0
+2.69,0.16,0.01,3,7.42,1.1,0.31,1.36,0.1,14,6.59,0,0
+-6.61,0.02,0.11,12.3,1.19,0.41,0.49,-6.72,0.01,14,1.05,0,0
+-1.83,0.07,0.05,8.8,4.86,2.07,2.15,-2.31,0.04,14,5.05,0,0
+-1.86,0.04,0.04,10.2,5.53,0.44,0.36,-2.11,0.02,14,5.32,0,0
+-4.5,0.03,0.07,17,3.08,0.48,0.45,-4.69,0.02,14,2.9,0,0
+-3.43,-0.15,0.03,4.7,5.34,0.3,0.09,-3.43,-0.07,6,5.76,1,0
+4.39,0.24,0.09,12.5,7.17,1.23,0.33,2.2,0.15,14,6.04,0,1
+-2.93,0.05,0.04,9.6,4.31,0.5,0.35,-3.26,0.03,14,4.03,0,0
+2.26,0.16,0.05,8.8,6.89,1.3,0.26,0.85,0.1,14,6.05,0,1
+-1.78,0.03,0.07,29.5,5.7,1.87,1.79,-1.96,0.02,14,5.86,0,0
+-0.54,0.16,0.01,2.6,4.37,1.37,0.29,-1.86,0.1,14,3.56,0,0
+-1.53,0.15,0.06,9.1,3.62,1.05,0.27,-2.75,0.09,14,2.81,0,0
+-0.85,0,0.07,19.5,7.25,0,0,-0.85,0,1,7.25,1,1
+-1.48,0.02,0.03,11.4,6.21,0.49,0.31,-1.61,0.01,14,6.1,0,0
+-4.82,0.02,0.05,19.4,2.97,0.1,0.23,-4.93,0.01,14,2.86,0,0
+-5.13,0.04,0.02,5.8,2.36,0.37,0.21,-5.36,0.02,14,2.12,0,0
+-2.47,0.02,0.01,4.5,5.23,0.32,0.3,-2.61,0.01,14,5.1,0,0
+1.41,0.18,0.03,13.5,5.66,0.66,0.15,-1.01,0.08,6,5.27,1,0
+-5.54,0,0.03,13,2.49,0.25,0.21,-5.57,0,14,2.47,0,0
+0.92,0.17,0.02,3.5,5.44,1.29,0.28,-0.56,0.11,14,4.58,0,0
+-1.19,0.04,0.06,9.7,6.16,0.35,0.18,-1.53,0.02,10,5.98,0,0
+3.46,0.24,0.06,17.2,6.26,1.33,0.2,1.26,0.15,14,5.13,0,1
+-2.99,-0.02,0.02,7.7,5.24,0.43,0.32,-2.9,-0.01,14,5.37,0,0
+-3.47,-0.17,0.05,6.1,5.31,0.46,0.12,-3.47,-0.06,4,5.6,1,0
+-6.02,0.02,0.04,6.4,1.78,0.29,0.36,-6.13,0.01,14,1.67,0,0
+-1.94,0.01,0.05,7.2,6.04,0.23,0.16,-2.03,0,3,6.03,1,0
+4.3,0.34,0.11,16.8,5.46,0.28,0.23,-0.47,0.11,4,5.03,1,0
+-4.36,0.02,0.09,13.7,3.31,0.37,0.21,-4.5,0.02,14,3.17,0,0
+-4.25,-0.01,0.06,22.7,3.97,0.16,0.16,-4.19,-0.01,14,4.06,0,0
+-2.84,0,0.1,21.8,5.27,0,0,-2.84,0,1,5.27,1,1
+-1.57,0.03,0.11,12.6,6.04,0.61,0.53,-1.73,0.02,14,5.9,0,0
+-4.57,-0.12,0.07,7.1,4.21,0.83,0.28,-4.57,-0.07,10,4.82,0,0
+4.53,0.25,0.07,27.3,6.9,0.12,0,-0.31,0.05,2,6.78,1,1
+-3.29,0,0.01,2.6,4.82,0,0,-3.29,0,1,4.82,1,0
+-0.85,0.17,0.06,19.3,3.82,1.17,0.23,-2.27,0.11,14,2.93,0,0
+-3.41,-0.03,0.03,12.1,5.08,0.42,0.26,-3.27,-0.02,14,5.28,0,0
+-2.75,0,0.03,2.6,5.21,0.48,0.4,-2.74,0,14,5.25,0,0
+2.93,0.22,0.05,8.9,6.3,1.91,0.4,0.97,0.14,14,5.31,0,1
+-1.53,-0.14,0.05,13.4,7.17,0.21,0.09,-1.53,-0.05,5,7.46,1,0
+4.32,0.3,0.04,4.9,5.47,0.1,0.32,-0.36,0.12,5,4.96,1,0
+-6.37,0,0.04,11.6,1.8,0.25,0.23,-6.34,0,14,1.84,0,0
+-2.91,0.02,0.04,2.7,4.66,0.22,0.39,-3.05,0.01,14,4.54,0,0
+-3.14,0.03,0.01,3.7,4.42,0.48,0.39,-3.33,0.02,14,4.25,0,0
+-4.51,0.02,0.06,15.5,3.21,0.19,0.24,-4.64,0.01,14,3.09,0,0
+-3.87,-0.2,0.02,2.6,4.92,0.72,0.3,-3.87,-0.07,4,5.29,1,0
+1.85,0.19,0.08,32.9,5.82,0.9,0.31,0.14,0.12,14,4.85,0,1
+0.83,0.15,0.09,21.3,5.83,0.85,0.32,-0.44,0.1,14,5.02,0,0
+-0.98,-0.02,0.05,14.8,7.39,0.04,0.04,-0.76,-0.01,3,7.41,1,0
+-1.94,0.04,0.07,16.2,5.34,0.48,0.38,-2.17,0.02,14,5.15,0,0
+-3.04,0,0.04,4.2,4.99,0.23,0.21,-3.07,0,8,4.98,0,0
+0.32,0.17,0.05,8.9,4.98,1.17,0.19,-1.1,0.11,14,4.12,0,0
+-2.99,-0.1,0.07,20.3,5.73,0.79,0.19,-2.99,-0.06,12,6.39,0,0
+-3.63,0.03,0.01,4,3.92,0.58,0.51,-3.82,0.02,14,3.75,0,0
+-2.48,0.02,0.09,21.6,5.24,0.34,0.23,-2.61,0.01,14,5.11,0,0
+-4.84,0.02,0.04,12.2,2.89,0.49,0.38,-4.97,0.01,14,2.79,0,0
+-1.9,0.03,0.1,26.6,5.56,3.57,3.47,-2.06,0.02,14,7.2,0,0
+-1.46,0.13,0.04,12.2,4.05,0.39,0.25,-2.74,0.07,10,3.52,0,0
+4.82,0.26,0.08,11,6.9,1.66,0.31,2.1,0.16,12,5.87,0,1
+-3.86,0.03,0.03,14.8,3.44,0.34,0.29,-4.06,0.02,14,3.25,0,0
+-3.88,0.04,0.06,11.9,3.49,0.25,0.22,-4.15,0.03,14,3.23,0,0
+-0.99,-0.12,0.04,19.4,7.72,0.08,0.03,-0.78,-0.03,3,7.85,1,0
+-3.5,0.03,0.05,15.7,4.02,0.31,0.34,-3.67,0.02,14,3.86,0,0
+-3.98,0.02,0.02,13.2,3.82,0.25,0.3,-4.09,0.01,14,3.72,0,0
+-2.36,0.01,0.06,24.2,5.37,3.06,2.96,-2.44,0.01,14,6.18,0,0
+-2.32,0.06,0.07,12.4,4.65,2.7,2.49,-2.92,0.03,8,5.44,0,0
+-3.17,0.04,0.06,24.2,4.01,0.19,0.35,-3.42,0.02,14,3.78,0,0
+-2.28,0.04,0.09,13.2,5.11,0.43,0.24,-2.53,0.02,14,4.88,0,0
+1.62,0.16,0.01,3.7,6.51,0.78,0.21,0.03,0.09,10,5.91,0,0
+-6.48,0.02,0.03,6.5,1.27,0.41,0.34,-6.64,0.01,11,1.16,0,0
+-1.27,0,0.09,28.4,6.83,0,0,-1.27,0,1,6.83,1,1
+-3.43,-0.01,0.04,7.2,4.81,0.18,0.2,-3.36,-0.01,14,4.91,0,0
+-6.83,0.02,0.03,11.1,1,0.29,0.3,-6.93,0.01,14,0.86,0,0
+-4.32,0.01,0.09,16.9,3.51,0.28,0.29,-4.4,0.01,14,3.44,0,0
+-2.81,-0.01,0.03,10.1,5.3,0.23,0.19,-2.74,-0.01,14,5.38,0,0
+-3.38,0.03,0.06,13.2,4.26,0.37,0.29,-3.55,0.02,14,4.1,0,0
+-3.94,0.05,0.05,26.8,3.22,0.54,0.25,-4.3,0.03,14,2.9,0,0
+-1.47,0.05,0.06,14.9,5.67,0.46,0.45,-1.83,0.03,14,5.37,0,0
+0.73,0.15,0.08,16.6,5.73,1.4,0.36,-0.54,0.1,14,4.95,0,0
+-3.95,-0.07,0.05,6.2,4.8,0.85,0.3,-3.9,-0.05,14,5.33,0,0
+-4.81,0.02,0.09,17.5,2.85,0.43,0.32,-4.94,0.01,14,2.72,0,0
+-2.81,-0.01,0.04,9.9,5.41,0.32,0.3,-2.76,-0.01,11,5.46,0,0
+-1.54,0.13,0.06,8.8,4.03,1.08,0.3,-2.57,0.08,14,3.33,0,0
+-1.21,0.09,0.06,27.8,5.14,2.38,1.84,-1.87,0.06,14,5.26,0,0
+-3.04,-0.11,0.03,8.8,5.71,0.5,0.32,-3.04,-0.06,9,6.22,0,0
+2.54,0.2,0.06,20.8,6.17,1.08,0.28,0.78,0.13,14,5.18,0,1
+-3.51,-0.01,0.03,6,4.45,0.28,0.27,-3.47,0,14,4.52,0,0
+-5.27,0.03,0.07,18.2,2.27,0.41,0.18,-5.48,0.02,14,2.05,0,0
+0.93,0.24,0.02,5.5,3.77,0.28,0.01,-3.19,0.06,3,3.55,1,0
+-4.93,0.03,0.02,6.8,2.69,0.39,0.27,-5.1,0.02,14,2.51,0,0
+-3.92,-0.11,0.03,19.2,4.77,0.68,0.22,-3.92,-0.07,14,5.6,0,0
+2.01,0.19,0.06,16.6,5.94,1.06,0.34,0.28,0.12,14,4.96,0,1
+2.76,0.17,0.01,4.8,7.23,0.04,0.18,0.17,0.06,4,7,1,0
+1.33,0.18,0.07,6.6,5.59,0.74,0.15,-1.08,0.08,6,5.2,1,0
+-3.55,0.03,0.06,15.9,3.99,2.96,2.83,-3.74,0.02,14,4.97,0,0
+-1.8,0,0.03,9.2,6.31,0,0,-1.8,0,1,6.31,1,0
+-5.23,0.02,0.04,11.7,2.56,0.14,0.27,-5.34,0.01,14,2.44,0,0
+-4.78,0.02,0.06,6.1,2.93,0.3,0.24,-4.91,0.01,14,2.8,0,0
+-2.83,0.02,0.09,17.7,4.93,0.22,0.23,-2.92,0.01,14,4.84,0,0
+-3.02,0.02,0.05,10.3,4.67,0.31,0.24,-3.11,0.01,14,4.58,0,0
+-4.89,-0.05,0.03,11,3.88,0.45,0.2,-4.66,-0.03,14,4.23,0,0
+-2.48,-0.03,0.02,3.7,5.91,0.38,0.27,-2.31,-0.02,14,6.16,0,0
+-4.47,0.03,0.06,23.8,3.16,0.35,0.21,-4.63,0.02,14,3,0,0
+-3.05,-0.09,0.06,29.7,5.65,0.78,0.27,-3.05,-0.06,14,6.3,0,0
+-5.16,0.02,0.05,5.4,2.68,0.27,0.3,-5.26,0.01,14,2.59,0,0
+-5.03,0.03,0.04,16.1,2.62,0.21,0.2,-5.18,0.02,14,2.46,0,0
+-5.92,0.01,0.03,6.5,1.99,0.22,0.2,-5.99,0.01,14,1.91,0,0
+-4.97,-0.05,0.03,8,3.79,0.61,0.22,-4.76,-0.03,14,4.18,0,0
+-4.18,-0.02,0.11,19.4,4.15,0.25,0.14,-4.09,-0.01,14,4.28,0,0
+-5.82,0.03,0.04,15.4,1.75,0.47,0.2,-6.02,0.02,14,1.52,0,0
+-4.8,0.05,0.02,4,2.5,0.69,0.42,-5.1,0.03,14,2.22,0,0
+-0.51,0.11,0.06,7.1,5.36,1.08,0.4,-1.41,0.07,14,4.73,0,0
+-5.03,-0.06,0.07,12.5,3.74,0.55,0.15,-4.89,-0.04,14,4.17,0,0
+-1.66,0,0.1,13,6.23,0.32,0.31,-1.66,0,14,6.24,0,0
+-2.12,0.08,0.03,10.9,4.59,0.48,0.33,-2.67,0.05,14,4.15,0,0
+-4.06,0.03,0.03,4.5,3.44,0.21,0.15,-4.26,0.02,14,3.24,0,0
+-2.11,-0.09,0.04,7.7,6.67,0.04,0,-1.68,-0.02,2,6.71,1,0
+-4.8,-0.1,0.06,13.1,3.99,0.6,0.46,-4.8,-0.06,9,4.47,0,0
+-6.17,0.03,0.01,5.2,1.37,0.22,0.15,-6.39,0.02,14,1.1,0,0
+0.52,0.16,0.02,3.1,5.42,0.74,0.37,-0.8,0.1,14,4.59,0,0
+-5.19,0.02,0.03,16.1,2.55,0.35,0.28,-5.33,0.01,14,2.41,0,0
+-1.5,0.06,0.06,20.7,5.31,3.24,3.04,-1.91,0.04,14,6.29,0,0
+-3.88,-0.03,0.07,20.2,4.64,0.1,0.14,-3.65,-0.01,6,4.72,1,0
+-3.38,0,0.03,12.3,4.75,0.15,0.24,-3.36,0,14,4.78,0,0
+-4.88,0.05,0.09,20.4,2.39,0.5,0.21,-5.2,0.03,14,2.07,0,0
+-6.45,0,0.04,11.2,1.6,0.29,0.33,-6.46,0,14,1.6,0,0
+-1.11,0.14,0.06,5.2,4.22,1.07,0.36,-2.25,0.09,14,3.48,0,0
+0.54,0.12,0.1,25.5,6.25,0.72,0.23,-0.42,0.08,14,5.59,0,0
+-2.66,-0.1,0.08,20.8,6.02,0.77,0.29,-2.66,-0.06,13,6.74,0,0
+-3.51,-0.04,0.04,21.5,5.08,0.48,0.22,-3.32,-0.03,14,5.37,0,0
+-2.03,0.07,0.04,10,4.88,0.57,0.35,-2.5,0.04,14,4.5,0,0
+-3.21,0.02,0.06,8.7,4.53,3.79,3.73,-3.31,0.01,14,6.32,0,0
+-2.98,-0.02,0.02,4,5.26,0.33,0.3,-2.89,-0.01,14,5.41,0,0
+-5.97,0,0.05,6.7,2.13,0.31,0.3,-5.96,0,14,2.16,0,0
+-2.45,0.09,0.05,10.7,3.99,0.57,0.34,-3.12,0.06,14,3.48,0,0
+-2.94,0.06,0.06,13.7,3.98,2.32,2.35,-3.4,0.04,14,4.4,0,0
+2.48,0.19,0.03,10.7,6.56,1.11,0.18,0.83,0.12,14,5.62,0,0
+-2.4,0.03,0.12,21.1,5.16,0.18,0.19,-2.66,0.02,9,5.05,0,1
+-2.09,0.04,0.01,4.7,5.29,0.46,0.39,-2.43,0.02,10,5.12,0,0
+1.25,0.19,0.08,17.9,5.26,2.07,2.11,-0.43,0.12,14,4.9,0,0
+-1.47,0.11,0.03,5.7,4.54,2.74,2.2,-2.29,0.07,14,4.7,0,0
+-0.6,0.18,0.06,20.2,3.62,1.24,0.36,-2.21,0.12,14,2.66,0,0
+-5.11,0.02,0.08,15,2.59,0.21,0.22,-5.26,0.02,14,2.44,0,0
+-1.21,0.04,0.06,21.1,5.97,0.2,0.31,-1.47,0.03,14,5.74,0,0
+-3.77,0.05,0.04,10.1,3.53,0.26,0.24,-4.15,0.03,10,3.33,0,0
+-4,0.02,0.02,6.2,3.71,0.33,0.2,-4.11,0.01,14,3.59,0,0
+1.18,0.17,0.05,18.5,5.72,0.39,0.07,-1.38,0.06,4,5.49,1,1
+-3.56,0.03,0.05,34.9,3.92,0.36,0.2,-3.74,0.02,14,3.74,0,0
+-1.06,0.11,0.02,6,4.84,0.91,0.25,-1.95,0.07,14,4.21,0,0
+-1.76,-0.02,0.06,15.3,6.38,0.43,0.37,-1.67,-0.01,14,6.52,0,0
+-2.65,0.05,0.06,12.6,4.48,2.09,1.97,-2.99,0.03,14,4.72,0,0
+3.94,0.22,0.02,12.6,7.19,1.65,0.26,1.86,0.14,13,6.24,0,0
+3.43,0.2,0.02,7.5,7.16,0.66,0.25,1.27,0.11,10,6.42,0,1
+-1.25,0.03,0.08,16.1,6.18,0.28,0.23,-1.44,0.02,14,6.01,0,0
+-0.15,0.11,0.05,5.3,5.7,0.61,0.36,-1.05,0.07,14,5.06,0,0
+-2.31,0.06,0.02,4.2,4.67,0.34,0.21,-2.91,0.03,8,4.47,0,0
+-5.34,0,0.03,6.4,2.63,0.25,0.23,-5.37,0,14,2.61,0,0
+-4.92,-0.05,0.07,33.2,3.79,0.31,0.39,-4.7,-0.03,14,4.13,0,0
+-6.66,0.02,0.03,2.8,1.07,0.13,0.23,-6.8,0.01,14,0.89,0,0
+-3.3,0.05,0.06,16.6,3.91,0.43,0.28,-3.62,0.03,14,3.62,0,0
+-4.5,-0.01,0.04,21.9,3.56,0.28,0.29,-4.44,-0.01,14,3.65,0,0
+-3.73,-0.02,0.03,3.6,4.64,0.17,0.12,-3.63,-0.01,14,4.78,0,0
+-2.86,0.02,0.09,34,4.65,0.27,0.23,-3,0.01,14,4.51,0,0
+-4.87,0.01,0.06,17.4,3.09,0.37,0.35,-4.92,0.01,14,3.05,0,0
+0.48,0.14,0.09,17.9,5.7,0.88,0.31,-0.69,0.09,14,4.95,0,0
+-6.79,0.01,0.03,9.9,1.22,0.41,0.32,-6.82,0,14,1.19,0,0
+-3.57,-0.02,0.04,12,4.84,0.15,0.2,-3.45,-0.01,14,4.99,0,0
+-3.39,0.04,0.06,21.7,3.91,0.37,0.56,-3.64,0.02,14,3.69,0,0
+-5.22,-0.06,0.06,13.7,3.54,0.39,0.29,-5.04,-0.04,14,3.95,0,0
+-4.51,-0.14,0.02,5.4,4.28,0.36,0.19,-4.51,-0.06,6,4.67,1,0
+-1.82,-0.03,0.15,23.8,6.61,0.15,0.24,-1.64,-0.01,9,6.74,0,0
+1.91,0.21,0.12,17.3,5.36,1.44,0.2,-0.02,0.14,14,4.32,0,0
+-6.78,0.01,0.02,7.6,1.12,0.22,0.31,-6.85,0.01,14,1.02,0,0
+-2.81,0.03,0.07,21.8,4.59,3.71,3.56,-2.98,0.02,14,5.79,0,0
+-2.34,-0.09,0.01,4.7,6.4,0.08,0.16,-2.22,-0.04,7,6.68,1,0
+-3.83,0.04,0.02,5.1,3.61,0.27,0.35,-4.06,0.02,14,3.4,0,0
+-2.04,0.06,0.11,22.1,4.92,0.54,0.17,-2.48,0.04,14,4.55,0,0
+-3.9,-0.01,0.06,14.7,4.39,3.4,3.46,-3.8,-0.01,8,5.99,0,0
+-5.67,0.04,0.03,11.7,1.76,0.69,0.46,-5.93,0.02,14,1.5,0,0
+-1.44,0.01,0.05,22.4,6.42,0.13,0.17,-1.54,0.01,8,6.39,0,0
+0.28,0.18,0.04,16.7,4.48,1.35,0.3,-1.34,0.12,14,3.55,0,0
+-6.63,0.02,0.05,24.9,1.1,0.51,0.22,-6.77,0.01,14,0.92,0,0
+-6.74,0.01,0.04,8.7,1.16,0.22,0.23,-6.81,0.01,14,1.07,0,0
+-4.36,0.02,0.03,8.9,3.36,0.57,0.55,-4.5,0.01,14,3.25,0,0
+-3.27,-0.09,0.07,2.9,5.51,0.17,0.03,-2.93,-0.02,3,5.6,1,0
+-5.76,0.03,0.05,6.7,1.79,0.59,0.39,-5.97,0.02,14,1.55,0,0
+-0.86,0.07,0.04,7,5.82,3.61,3.42,-1.34,0.04,14,6.88,0,0
+0.4,0.06,0.05,16.7,7.41,0.24,0.13,-0.32,0.02,4,7.33,1,0
+-5.57,0,0.04,5.5,2.47,0.31,0.29,-5.58,0,14,2.47,0,0
+0.88,0.12,0.02,6.8,6.36,2.52,2.05,-0.09,0.08,14,6.48,0,0
+-4.46,0.02,0.06,17.9,3.28,0.34,0.2,-4.6,0.01,14,3.14,0,0
+1.6,0.25,0.03,8.1,4.08,1.17,0.11,-1.22,0.14,10,3.18,0,0
+0.52,0.08,0.07,13.7,7.07,0.18,0.18,-0.64,0.02,3,7,1,0
+0.71,0.1,0.03,5.6,6.72,2.66,2.35,-0.06,0.06,14,6.87,0,0
+-3.04,0.07,0.03,29,3.8,0.62,0.29,-3.54,0.04,14,3.38,0,0
+2.78,0.25,0.04,5.2,5.26,0.12,0,-1.98,0.05,2,5.14,1,0
+-0.84,0.09,0.02,9.6,5.44,3.83,3.33,-1.53,0.06,14,6.54,0,0
+2.21,0.2,0.04,14.4,5.9,1.23,0.24,0.39,0.13,14,4.89,0,0
+-5.96,-0.01,0.05,9,2.28,0.22,0.24,-5.9,-0.01,14,2.38,0,0
+-4.07,-0.03,0.04,10.5,4.5,0.47,0.28,-3.9,-0.02,14,4.74,0,0
+-5.08,-0.01,0.07,17.9,3.11,0.31,0.3,-5.04,0,14,3.17,0,0
+-3.28,-0.1,0.02,6.6,5.29,0.93,0.25,-3.28,-0.06,14,6.03,0,0
+-4.69,-0.01,0.07,37.2,3.57,0.29,0.32,-4.64,-0.01,14,3.66,0,0
+-2.68,0.04,0.02,3.7,4.67,2.94,2.71,-2.94,0.03,14,5.56,0,0
+-4.61,-0.02,0.08,21.1,3.69,3.26,3.42,-4.52,-0.01,14,5.05,0,0
+-2.37,-0.1,0.09,20.4,6.2,0.66,0.22,-2.37,-0.06,14,6.95,0,0
+-2.42,-0.07,0.07,14,6.34,0.45,0.33,-2.14,-0.03,5,6.51,1,0
+-4.27,-0.25,0.1,15.7,4.52,0.12,0,-4.27,-0.05,2,4.66,1,0
+-1.3,0.03,0.06,16.8,6.3,0.13,0.18,-1.63,0.01,4,6.27,1,0
+-3.08,-0.11,0.04,21,5.67,0.58,0.15,-3.08,-0.06,9,6.17,0,0
+-4.46,-0.03,0.18,31.9,4.07,0.42,0.31,-4.31,-0.02,14,4.29,0,0
+-4.27,-0.21,0.07,13.4,4.52,0.4,0.28,-4.27,-0.07,4,4.88,1,0
+-4.78,-0.01,0.06,14,3.46,3.33,3.47,-4.73,-0.01,14,5.31,0,0
+-0.38,0.05,0.07,23.8,6.75,0.37,0.34,-0.71,0.03,14,6.47,0,0
+-4.36,-0.01,0.01,3.6,3.86,0.36,0.35,-4.31,-0.01,14,3.92,0,0
+-1.74,-0.03,0.03,13.7,6.75,0.1,0.11,-1.47,-0.01,4,6.8,1,0
+-1.91,0,0.03,5.9,6.11,0.23,0.24,-1.96,0,4,6.12,1,0
+-3.48,-0.13,0.03,5.9,5.24,0.61,0.35,-3.48,-0.08,14,6.19,0,0
+0.67,0.08,0.11,17.7,7.17,0.44,0.17,-0.11,0.04,9,6.86,0,0
+-0.59,0.09,0.03,14.6,5.73,2.87,2.94,-1.23,0.05,14,6.48,0,0
+-5.09,-0.04,0.09,13.1,3.46,0.54,0.36,-4.92,-0.02,14,3.72,0,0
+-0.7,0.03,0.1,13.7,6.71,0.4,0.3,-0.91,0.02,14,6.51,0,0
+-3.34,-0.09,0.03,7.2,5.44,0.18,0.14,-3.02,-0.03,3,5.56,1,0
+-3.09,-0.07,0.05,15.8,5.56,0.79,0.29,-3.04,-0.05,14,6.08,0,0
+-3.85,0,0.06,10.5,4.2,0.33,0.29,-3.87,0,14,4.19,0,0
+-5.33,-0.03,0.04,18.9,3.19,0.3,0.43,-5.17,-0.02,14,3.43,0,0
+-2.08,0.05,0.13,27.1,5.12,2.63,2.41,-2.4,0.03,14,5.62,0,0
+-1.09,0.06,0.02,4.4,5.74,3.13,2.86,-1.48,0.04,14,6.5,0,0
+-1.93,-0.16,0.03,4.4,6.63,0.84,0.15,-1.93,-0.09,11,7.55,0,0
+-4.92,-0.02,0.02,3.3,3.43,0.27,0.3,-4.83,-0.01,14,3.57,0,0
+-3.44,0,0.06,11.6,4.42,3.37,3.39,-3.46,0,14,6.12,0,0
+-1.1,0.02,0.1,15,6.56,0.34,0.24,-1.21,0.01,14,6.45,0,0
+-4.8,-0.11,0.06,29.2,3.97,0.84,0.19,-4.8,-0.07,14,4.78,0,0
+-2.96,-0.02,0.02,11.8,5.23,2.86,3.02,-2.84,-0.01,14,6.17,0,0
+-4.56,0,0.03,12.3,3.45,0.4,0.39,-4.58,0,14,3.45,0,0
+-2.95,-0.08,0.05,8.9,5.6,0.73,0.33,-2.95,-0.05,14,6.19,0,0
+-4.07,-0.02,0.07,30.4,4.11,0.49,0.48,-3.98,-0.01,14,4.25,0,0
+-4.5,-0.07,0.06,28.7,4.24,0.74,0.26,-4.47,-0.05,14,4.79,0,0
+-6.2,-0.03,0.04,8.5,2.35,0.36,0.32,-6.04,-0.02,14,2.6,0,0
+0.03,0.07,0.04,16.9,6.66,2.03,1.94,-0.46,0.04,14,6.81,0,0
+-3.25,-0.03,0.05,7.2,5.13,0.29,0.2,-3.11,-0.02,14,5.33,0,0
+-2.46,-0.01,0.06,14.8,5.68,1.89,2.01,-2.42,-0.01,14,6.24,0,0
+-0.32,0.04,0.04,2.7,7,0.36,0.36,-0.6,0.02,12,6.82,0,0
+-3.48,0.04,0.01,4.7,3.93,0.19,0.17,-3.75,0.03,14,3.68,0,0
+-6.84,-0.05,0.03,6.5,1.93,0.49,0.19,-6.61,-0.03,14,2.33,0,0
+-1.89,-0.07,0.05,24.4,6.79,0.49,0.16,-1.73,-0.04,9,7.08,0,0
+-6.22,-0.04,0.05,10.1,2.46,0.49,0.21,-6.02,-0.03,14,2.78,0,0
+-3.23,-0.07,0.02,7.1,5.39,0.28,0.25,-3.14,-0.04,14,5.87,0,0
+-5.08,-0.03,0.06,16.1,3.38,0.47,0.35,-4.94,-0.02,14,3.58,0,0
+-4.86,-0.01,0.1,23.9,3.41,0.32,0.35,-4.78,-0.01,14,3.53,0,0
+2.92,0.23,0.03,11.7,5.98,0.22,0.01,-1.01,0.06,3,5.77,1,0
+-1.99,-0.25,0.06,17.5,6.78,0.12,0,-1.99,-0.05,2,6.92,1,0
+-6.36,-0.01,0.02,12.7,1.96,0.2,0.14,-6.28,-0.01,14,2.08,0,0
+-1.7,0.04,0.03,3.2,5.65,0.07,0.21,-2.18,0.02,5,5.58,1,0
+-3.94,-0.06,0.06,10.6,4.83,0.21,0.2,-3.8,-0.04,14,5.26,0,0
+-2.01,0.06,0.09,18.8,4.94,0.4,0.24,-2.46,0.04,14,4.57,0,0
+-4.03,-0.04,0.04,15.5,4.6,0.67,0.44,-3.82,-0.03,14,4.94,0,0
+-6.5,-0.1,0.03,4.7,2.27,0.82,0.19,-6.5,-0.06,14,3.05,0,0
+-7.45,-0.03,0.14,23.2,1.1,0.34,0.22,-7.3,-0.02,14,1.39,0,0
+-4.95,-0.09,0.07,16.7,3.78,0.73,0.24,-4.95,-0.06,14,4.43,0,0
+-2.68,-0.03,0.07,24.7,5.61,0.39,0.19,-2.55,-0.02,14,5.8,0,0
+-2.7,0.04,0.08,17.8,4.8,0.52,0.32,-2.93,0.02,14,4.6,0,0
+-2.05,-0.01,0.04,15.8,5.95,0.62,0.5,-2.01,0,14,6.03,0,0
+-5.25,-0.01,0.04,30,2.97,0.28,0.31,-5.21,-0.01,14,3.05,0,0
+-4.52,-0.09,0.04,12.7,4.25,0.54,0.21,-4.52,-0.06,14,4.9,0,0
+-4.98,-0.05,0.07,16.8,3.75,0.27,0.32,-4.77,-0.03,14,4.09,0,0
+-4.5,-0.02,0.08,14.3,3.83,0.45,0.35,-4.41,-0.01,11,3.93,0,0
+-3.92,-0.04,0.08,29.4,4.64,2.29,2.59,-3.74,-0.02,14,5.58,0,0
+-6.46,-0.02,0.02,5.6,1.97,0.44,0.29,-6.35,-0.01,14,2.16,0,0
+-4.25,0.01,0.08,12.1,3.69,0.36,0.34,-4.31,0.01,14,3.65,0,0
+-2.71,-0.04,0.04,18.7,5.76,0.31,0.27,-2.54,-0.02,14,6.02,0,0
+-3.96,0,0.09,44.2,4.02,0.34,0.37,-3.97,0,14,4.02,0,0
+-5.55,-0.02,0.04,4.4,2.76,0.49,0.42,-5.46,-0.01,14,2.91,0,0
+-1.96,-0.14,0.09,13.6,6.63,0.68,0.33,-1.96,-0.08,11,7.43,0,0
+-2.99,-0.02,0.08,13.5,5.2,0.73,0.68,-2.9,-0.01,14,5.35,0,0
+-4.5,-0.27,0.01,8.5,4.29,0.13,0,-4.5,-0.05,2,4.44,1,0
+-6.5,-0.04,0.05,16.6,2.21,0.61,0.49,-6.3,-0.03,14,2.57,0,0
+-2.95,-0.33,0.07,20.2,5.84,0.15,0,-2.95,-0.07,2,6.02,1,0
+-3.35,-0.03,0.01,3.6,5.13,0.32,0.26,-3.2,-0.02,14,5.33,0,0
+-3.17,-0.14,0.05,14.6,5.56,0.56,0.21,-3.17,-0.08,11,6.38,0,0
+-4.14,-0.06,0.01,3.3,4.55,0.43,0.19,-4.03,-0.04,14,5.01,0,0
+-0.25,0.03,0.06,24.7,7.13,0.29,0.21,-0.45,0.02,14,6.94,0,0
+-6.91,-0.03,0.1,19.6,1.6,0.36,0.18,-6.77,-0.02,14,1.83,0,0
+-1.06,0.01,0.05,8.8,6.75,0.36,0.38,-1.12,0.01,14,6.69,0,0
+-0.41,0.04,0.02,6.1,7.01,0.08,0.03,-0.9,0.01,3,6.97,1,0
+-2.48,0.04,0.05,10.9,4.91,0.53,0.4,-2.75,0.03,14,4.67,0,0
+-7.07,-0.01,0.15,20.8,1.18,0.18,0.3,-7.01,-0.01,14,1.29,0,0
+0.14,0.08,0.04,19.5,6.73,0.06,0.09,-1,0.02,3,6.65,1,0
+-2.84,0.04,0.04,8.7,4.59,0.32,0.18,-3.09,0.02,14,4.36,0,0
+-6.56,-0.03,0.02,5.5,1.89,0.23,0.25,-6.44,-0.02,14,2.1,0,0
+-6.96,-0.01,0.03,15.6,1.31,0.34,0.3,-6.9,-0.01,14,1.42,0,0
+-3.76,-0.02,0.03,19.1,4.4,0.42,0.29,-3.68,-0.01,14,4.51,0,0
+-4.81,-0.04,0.06,6.4,3.78,0.28,0.32,-4.62,-0.02,14,4.07,0,0
+-3.53,-0.11,0.03,8,5.02,0.99,0.22,-3.53,-0.07,14,5.83,0,0
+-0.79,0.03,0.03,5.5,6.8,0.6,0.4,-0.97,0.02,11,6.7,0,0
+-4.51,-0.03,0.03,7.8,3.82,0.47,0.25,-4.35,-0.02,14,4.06,0,0
+-1.51,-0.08,0.12,35.4,7.14,0.25,0.19,-1.38,-0.04,8,7.43,0,0
+0.55,0.12,0.04,10.8,5.92,3.53,2.87,-0.45,0.08,14,6.5,0,0
+-2.73,0,0.04,17.5,5.39,0.26,0.26,-2.72,0,14,5.41,0,0
+-2.8,0,0.09,18.1,5.34,0.4,0.37,-2.78,0,13,5.37,0,0
+-4.77,-0.02,0.05,5.4,3.69,0.24,0.27,-4.62,-0.01,10,3.82,0,0
+-5.17,-0.02,0.1,12.5,3.27,0.28,0.27,-5.05,-0.02,14,3.47,0,0
+1.08,0.12,0.06,15.9,6.72,0.21,0.05,-0.66,0.04,4,6.54,1,0
+0.26,0.08,0.02,9.6,6.78,0.18,0.14,-0.84,0.03,4,6.67,1,0
+-3.69,-0.03,0.04,6.3,4.77,0.29,0.21,-3.55,-0.02,14,4.98,0,0
+-4,-0.01,0.06,17.8,4.15,0.11,0.16,-3.93,-0.01,14,4.25,0,0
+-6.71,-0.03,0.1,26.2,1.84,0.34,0.28,-6.55,-0.02,14,2.1,0,0
+-2.07,0.03,0.07,11,5.49,0.32,0.18,-2.25,0.02,14,5.32,0,0
+-4.61,-0.1,0.01,2.6,4.15,0.63,0.25,-4.61,-0.06,14,4.88,0,0
+-2.07,-0.01,0.04,9.1,6.02,0.62,0.56,-2.04,0,14,6.07,0,0
+-2.53,-0.05,0.12,18.8,6.23,0.2,0.27,-2.14,-0.02,5,6.35,1,0
+-2.98,-0.08,0.08,18,5.65,0.56,0.11,-2.96,-0.05,14,6.19,0,0
+-3.25,-0.01,0.18,20.3,4.96,0.01,0.05,-3.18,0,3,4.97,1,0
+-3.07,-0.08,0.03,3.9,5.72,0.11,0.01,-2.7,-0.02,3,5.8,1,0
+-5.41,-0.12,0.03,13.9,3.36,0.95,0.4,-5.41,-0.08,14,4.28,0,0
+-2.94,0.01,0.12,19,5.02,0.2,0.18,-2.99,0.01,14,4.97,0,0
+-4.94,-0.06,0.07,31.6,3.76,0.39,0.34,-4.8,-0.04,14,4.21,0,0
+-2.67,0.01,0.09,16.9,5.19,0.36,0.29,-2.74,0.01,14,5.12,0,0
+-7.34,-0.03,0.04,3.1,1.17,0.34,0.35,-7.2,-0.02,14,1.42,0,0
+-6.35,-0.03,0.08,15.9,2.15,0.49,0.3,-6.22,-0.02,14,2.37,0,0
+-3.68,-0.33,0.03,8.2,5.11,0.15,0,-3.68,-0.07,2,5.29,1,0
+-1.01,-0.1,0.06,9.6,7.54,0.25,0.08,-1.01,-0.05,8,7.92,0,0
+-6.66,-0.03,0.04,8,1.81,0.56,0.34,-6.53,-0.02,14,2.02,0,0
+-4.68,-0.03,0.03,8.8,3.89,0.3,0.21,-4.51,-0.02,14,4.14,0,0
+2.98,0.19,0.04,10.2,7,0.09,0,-0.45,0.04,2,6.9,1,0
+-3.04,0.01,0.02,4.1,4.91,0.22,0.23,-3.08,0.01,14,4.87,0,0
+-4.66,-0.02,0.08,12.9,3.76,0.25,0.45,-4.55,-0.01,14,3.94,0,0
+-2.4,-0.03,0.03,7.2,5.92,2.83,3.08,-2.24,-0.02,14,7.25,0,0
+-0.3,0.06,0.01,6,6.65,0.44,0.38,-1.09,0.02,4,6.6,1,0
+-3.87,0.02,0.11,15.2,3.89,0.35,0.24,-4,0.01,14,3.76,0,0
+-5.61,-0.01,0.05,22.6,2.65,0.29,0.29,-5.55,-0.01,14,2.76,0,0
+-2.38,0.03,0.02,4.6,5.26,0.2,0.3,-2.55,0.02,14,5.1,0,0
+-6.36,-0.05,0.07,16.9,2.39,0.33,0.18,-6.14,-0.03,14,2.76,0,0
+-2.31,0.08,0.06,8.1,4.36,0.04,0,-3.5,0.02,2,4.32,1,0
+-6.13,-0.03,0.1,9.2,2.33,0.61,0.46,-6,-0.02,14,2.55,0,0
+-3.51,0.02,0.04,9.2,4.34,0.24,0.23,-3.6,0.01,14,4.24,0,0
+-0.96,0.11,0.02,8.5,4.9,2.69,2.06,-1.87,0.07,14,4.78,0,0
+-1.83,0.07,0.06,16.7,5.02,0.14,0.06,-2.78,0.02,3,4.96,1,0
+-3.91,0.02,0.07,15.8,3.95,0.22,0.21,-4.03,0.01,9,3.89,0,0
+-3.43,-0.02,0.13,18.7,4.94,0.42,0.3,-3.32,-0.01,14,5.09,0,0
+-5.42,-0.08,0.02,2.9,3.35,0.59,0.36,-5.42,-0.05,14,3.93,0,0
+-3.3,0.05,0.08,26.9,4.03,0.53,0.29,-3.6,0.03,14,3.76,0,0
+-6.18,-0.04,0.08,10.9,2.39,0.24,0.34,-6.01,-0.02,14,2.67,0,0
+-4.48,0.01,0.02,6.9,3.54,0.43,0.41,-4.51,0,14,3.52,0,0
+-4.06,-0.06,0.02,5.4,4.56,0.58,0.27,-3.88,-0.04,14,4.96,0,0
+-1.46,0.06,0.03,7.2,5.64,0.2,0.2,-2.06,0.02,6,5.51,1,0
+-4.09,0,0.07,17.5,4.03,0,0,-4.09,0,1,4.03,1,0
+-2.32,0,0.02,5.7,5.77,0.14,0.17,-2.31,0,11,5.79,0,0
+-5.53,-0.04,0.06,20.6,3.1,0.44,0.26,-5.34,-0.03,14,3.41,0,0
+-5.8,-0.04,0.03,12.5,2.83,0.27,0.32,-5.62,-0.02,14,3.12,0,0
+-4.13,-0.03,0.07,22.6,4.3,0.54,0.41,-3.98,-0.02,14,4.54,0,0
+-6.02,-0.02,0.06,26.6,2.37,0.53,0.47,-5.92,-0.01,14,2.52,0,0
+-2.62,-0.02,0.08,25.8,5.61,0.39,0.36,-2.54,-0.01,14,5.73,0,0
+-2.34,-0.09,0.02,5.4,6.29,0.57,0.26,-2.34,-0.06,14,6.98,0,0
+-5.23,-0.01,0.02,17.9,3,0.27,0.3,-5.16,-0.01,14,3.1,0,0
+-1.55,0.02,0.1,26.6,6.13,0.24,0.3,-1.7,0.01,13,6.01,0,0
+-2.51,0,0.01,2.2,5.4,0.33,0.33,-2.49,0,14,5.44,0,0
+-3.45,-0.01,0.02,8.9,4.6,0.41,0.34,-3.39,-0.01,14,4.69,0,0
+0.2,0.18,0.03,11.7,4.55,0.3,0.04,-2.71,0.05,3,4.39,1,0
+-3.77,-0.08,0.01,2.7,5.01,0.44,0.19,-3.65,-0.04,8,5.32,0,0
+-5.12,-0.02,0.04,7.9,3.25,0.32,0.22,-5.02,-0.01,14,3.39,0,0
+-4.54,-0.04,0.02,4,4.01,0.4,0.4,-4.36,-0.02,14,4.29,0,0
+-4.15,-0.02,0.06,32.5,4.24,2.97,3.22,-4.04,-0.01,14,5.31,0,0
+-3.52,-0.02,0.11,16.2,4.84,0.21,0.15,-3.35,-0.01,4,4.87,1,0
+-1.37,0.09,0.03,3.9,5.07,3.04,2.76,-2.02,0.06,14,5.74,0,0
+1.07,0.13,0.01,5.1,6.33,2.99,2.25,-0.02,0.09,14,6.55,0,0
+-3.49,0.02,0.03,9.8,4.31,0.25,0.24,-3.6,0.01,14,4.2,0,0
+-1.88,0.02,0.14,14.6,5.82,0.32,0.31,-2,0.01,14,5.71,0,0
+-0.97,-0.02,0.07,19.9,7.21,0.64,0.42,-0.85,-0.01,14,7.38,0,0
+-5.78,0,0.09,16.5,2.35,0.35,0.38,-5.76,0,14,2.38,0,0
+-6.62,-0.01,0.01,5.1,1.62,0.21,0.21,-6.57,-0.01,14,1.7,0,0
+-2.85,0,0.11,25.1,5.03,0.33,0.34,-2.85,0,14,5.06,0,0
+-3.5,-0.01,0.03,5.1,4.62,2.14,2.24,-3.43,-0.01,14,5.15,0,0
+-3.55,0.02,0.05,12.2,4.15,0.25,0.22,-3.7,0.02,14,4,0,0
+-0.04,0.04,0.05,21,7.16,0.54,0.39,-0.29,0.02,14,6.95,0,0
+-3.83,-0.15,0.05,9.8,4.95,0.21,0.12,-3.83,-0.07,6,5.38,1,0
+-4.36,-0.02,0.03,9,3.87,0.3,0.39,-4.28,-0.01,14,3.99,0,0
+-0.17,0.09,0.04,12,6.29,0.08,0.13,-1.31,0.03,4,6.18,1,0
+-3.45,0,0.07,11.7,4.6,2.53,2.55,-3.44,0,14,5.37,0,0
+-4.4,-0.1,0.04,7,4.34,0.68,0.29,-4.4,-0.06,14,5.05,0,0
+-3.68,-0.1,0.06,14.4,5.11,0.21,0.1,-3.4,-0.03,3,5.23,1,0
+-4.37,-0.2,0.08,20.4,4.42,0.47,0.14,-4.37,-0.08,5,4.88,1,0
+-2.49,-0.02,0.04,9.4,5.7,0.44,0.39,-2.36,-0.02,14,5.88,0,0
+-3.17,0.03,0.02,4.7,4.38,2.37,2.37,-3.35,0.02,14,5.13,0,0
+-1.68,0.05,0.02,3.3,5.52,3.42,3.21,-1.98,0.03,14,6.61,0,0
+-4.41,-0.02,0.01,4.7,3.94,0.28,0.14,-4.29,-0.01,14,4.11,0,0
+-3.33,0.02,0.04,20.3,4.43,0.44,0.39,-3.45,0.01,14,4.32,0,0
+-3.14,-0.08,0.05,21.8,5.63,0.33,0.08,-2.95,-0.03,6,5.84,1,0
+4.66,0.3,0.06,19,5.93,0.6,0.6,-0.69,0.08,3,5.75,1,0
+-4.79,-0.04,0.06,13.8,3.81,0.45,0.25,-4.61,-0.02,14,4.08,0,0
+-1.68,0.08,0.07,18.4,4.97,2.63,2.31,-2.25,0.05,14,5.33,0,0
+-3.08,0.03,0.06,13.4,4.48,0.51,0.26,-3.28,0.02,14,4.28,0,0
+-1.96,-0.02,0.03,18.2,6.3,0.36,0.31,-1.84,-0.02,14,6.48,0,0
+-6.92,-0.04,0.02,4.5,1.68,0.41,0.32,-6.75,-0.02,14,1.97,0,0
+-1.33,0.07,0.03,7.8,5.51,2.03,1.78,-1.81,0.04,14,5.67,0,0
+-1.11,0.03,0.03,4.3,6.45,0.31,0.25,-1.27,0.02,14,6.3,0,0
+-4.68,0,0.04,7.2,3.46,0.4,0.4,-4.65,0,14,3.51,0,0
+-3.7,0,0.02,7.9,4.44,0.18,0.24,-3.67,0,14,4.49,0,0
+-5.86,-0.09,0.05,8.3,2.91,0.71,0.3,-5.86,-0.05,14,3.57,0,0
+-2.15,0.03,0.07,29.1,5.4,0.32,0.25,-2.35,0.02,14,5.21,0,0
+-0.75,0.1,0.05,7.7,5.37,2.69,2.56,-1.5,0.06,14,5.77,0,0
+-3.63,-0.05,0.05,14.4,5.07,0.39,0.43,-3.42,-0.03,14,5.42,0,0
+-2.26,-0.12,0.02,6.1,6.48,0.34,0.03,-2.26,-0.05,6,6.82,1,0
+-5.5,-0.02,0.03,20.8,2.9,0.45,0.31,-5.39,-0.01,14,3.07,0,0
+-0.23,0.09,0.07,20.7,6.15,0.31,0.38,-1.28,0.04,6,5.97,1,0
+-4.76,-0.08,0.13,24.2,3.98,0.46,0.15,-4.75,-0.05,14,4.55,0,0
+-5.19,-0.15,0.07,32.1,3.58,1.01,0.24,-5.19,-0.09,14,4.73,0,0
+4.83,0.29,0.08,10.4,6.13,0.32,0.16,-0.11,0.1,4,5.75,1,0
+-2.17,-0.13,0.08,19.6,6.35,0.66,0.28,-2.17,-0.08,14,7.31,0,0
+-3.36,-0.03,0.11,17,5.11,0.48,0.4,-3.19,-0.02,14,5.37,0,0
+-6.94,-0.01,0.05,21.9,1.32,0.47,0.41,-6.89,-0.01,14,1.42,0,0
+-1.33,0.01,0.05,10.9,6.47,0.19,0.24,-1.37,0,14,6.44,0,0
+-6.47,-0.04,0.07,20.3,2.23,0.25,0.23,-6.27,-0.03,14,2.56,0,0
+-3.87,-0.01,0.04,11.5,4.39,0.25,0.25,-3.81,-0.01,14,4.48,0,0
+-1.99,0,0.07,10,5.99,0.1,0.12,-1.97,0,14,6.02,0,0
+-3.11,-0.01,0.05,18,4.92,0.11,0.16,-3.05,-0.01,14,5.02,0,0
+-6.15,-0.02,0.09,9.6,2.3,0.38,0.31,-6.03,-0.02,14,2.5,0,0
+-4.18,-0.1,0.07,27.9,4.53,0.74,0.14,-4.18,-0.07,14,5.31,0,0
+-6,-0.04,0.08,43.2,2.71,0.29,0.31,-5.79,-0.03,14,3.04,0,0
+-6.24,-0.01,0.03,6.1,2.08,0.44,0.38,-6.17,-0.01,14,2.2,0,0
+-0.24,0.03,0.04,5.9,7.04,0.27,0.37,-0.45,0.02,14,6.85,0,0
+-4.92,-0.03,0.02,4.4,3.67,0.53,0.29,-4.75,-0.02,14,3.93,0,0
+-4.48,-0.02,0.04,14.4,3.87,0.38,0.38,-4.38,-0.01,14,4.02,0,0
+-4.3,-0.03,0.05,13.2,4.19,2.6,2.84,-4.15,-0.02,14,5.07,0,0
+-3.55,0,0.09,35.1,4.56,0,0,-3.55,0,1,4.56,1,0
+-2.6,0.06,0.06,10.2,4.48,0.36,0.39,-2.99,0.04,14,4.14,0,0
+-5.45,-0.03,0.06,17.5,3.08,0.24,0.36,-5.3,-0.02,14,3.31,0,0
+4.41,0.59,0.11,29.4,5.57,0.25,0,-0.25,0.12,2,5.32,1,0
+-1.5,0.03,0.01,3.5,6.09,0.1,0.05,-1.85,0.01,4,6.04,1,0
+-7.07,-0.04,0.05,14.1,1.54,0.45,0.31,-6.9,-0.02,14,1.85,0,0
+-2.56,-0.02,0.06,15,5.79,0.26,0.2,-2.39,-0.01,4,5.83,1,0
+-3.26,0.04,0.05,21.7,4.12,0.09,0.25,-3.66,0.02,7,4.02,1,0
+0.45,0.06,0.1,10.8,7.25,0.34,0.38,0.03,0.04,14,6.9,0,0
+-3.01,0.01,0.06,32,4.92,0.29,0.35,-3.06,0.01,14,4.87,0,0
+-3.07,-0.1,0.05,9,5.6,0.94,0.34,-3.07,-0.06,14,6.34,0,0
+-1.14,0.02,0.03,6.5,6.56,0.24,0.22,-1.25,0.01,14,6.46,0,0
+-3.03,-0.02,0.03,13.5,5.07,0.49,0.52,-2.93,-0.01,14,5.23,0,0
+0.92,0.16,0.05,21.5,5.6,2.51,2.61,-0.47,0.1,14,5.83,0,0
+-1.39,0.1,0.02,5.6,4.82,2,1.38,-2.15,0.06,14,4.61,0,0
+-6.71,-0.03,0.07,17.8,1.82,0.44,0.4,-6.56,-0.02,14,2.07,0,0
+-7.4,-0.06,0.03,8.8,1.37,0.77,0.41,-7.25,-0.04,14,1.88,0,0
+-3.63,0,0.08,11.5,4.48,0,0,-3.63,0,1,4.48,1,0
+-4.25,0,0.11,16.8,3.91,0.07,0.08,-4.23,0,14,3.94,0,0
+-5.91,-0.02,0.03,9.1,2.48,0.25,0.16,-5.8,-0.01,14,2.65,0,0
+-4.38,0,0.03,11.6,3.79,0.44,0.36,-4.36,0,13,3.83,0,0
+-3.09,-0.13,0.07,20.8,5.65,0.77,0.18,-3.09,-0.07,10,6.32,0,0
+-0.31,0.04,0.11,18.2,6.93,0.48,0.25,-0.62,0.03,13,6.69,0,0
+-6.86,-0.03,0.11,12,1.64,0.36,0.27,-6.72,-0.02,14,1.87,0,0
+2.09,0.16,0.08,21.5,6.91,0.08,0,-0.66,0.03,2,6.83,1,0
+-2.66,0,0.07,9.8,5.16,2.55,2.56,-2.67,0,14,5.78,0,0
+-1.7,0.02,0.05,12,5.95,0.31,0.16,-1.79,0.01,14,5.86,0,0
+-2.74,0.01,0.06,13,5.07,2.58,2.57,-2.8,0.01,14,5.96,0,0
+-3.36,-0.07,0.09,44.3,5.28,0.8,0.44,-3.31,-0.05,14,5.82,0,0
+-6.74,-0.03,0.04,10,1.74,0.47,0.26,-6.61,-0.02,14,1.95,0,0
+-1.2,0,0.05,14.4,6.73,0.53,0.45,-1.21,0,14,6.74,0,0
+-6.1,-0.01,0.07,14.5,2.16,0.36,0.43,-6.05,-0.01,14,2.24,0,0
+-5.16,-0.03,0.08,18.9,3.35,0.45,0.47,-5.02,-0.02,14,3.58,0,0
+-5.97,-0.04,0.06,8.5,2.67,0.39,0.3,-5.79,-0.02,14,2.95,0,0
+-6.86,-0.03,0.04,14.8,1.67,0.41,0.24,-6.7,-0.02,14,1.93,0,0
+-4.02,-0.03,0.06,18.8,4.41,0.51,0.36,-3.89,-0.02,14,4.6,0,0
+-2.67,0.04,0.03,10.5,4.72,0.6,0.27,-2.94,0.03,14,4.48,0,0
+-3.02,0.04,0.03,20.1,4.31,0.59,0.32,-3.32,0.03,14,4.04,0,0
+-6.91,-0.01,0.02,14.1,1.41,0,0.13,-6.84,-0.01,14,1.52,0,0
+-2.43,-0.66,0.04,12.3,6.35,0.28,0,-2.43,-0.13,2,6.73,1,0
+-6.14,0,0.09,22.7,1.97,0.42,0.45,-6.13,0,14,2.01,0,0
+-5.13,-0.01,0.02,5.2,3.18,0.16,0.17,-5.06,-0.01,14,3.29,0,0
+-3.29,-0.04,0.06,40.2,5.22,0.36,0.23,-3.1,-0.02,14,5.49,0,0
+-4.02,-0.12,0.05,27.8,4.77,0.35,0.08,-4,-0.05,5,5.04,1,0
+-1.98,0.05,0.11,24.9,5.28,0.5,0.35,-2.29,0.03,14,5.01,0,0
+-5.91,-0.04,0.07,12.9,2.64,0.51,0.45,-5.74,-0.02,14,2.91,0,0
+-3.73,-0.07,0.05,9,5.03,0.52,0.24,-3.66,-0.04,13,5.51,0,0
+-1.84,-0.02,0.12,14.9,6.38,0.39,0.34,-1.72,-0.01,14,6.56,0,0
+-2.14,0.02,0.08,10.6,5.69,0.22,0.15,-2.34,0,3,5.68,1,0
+-4.13,-0.05,0.03,4.2,4.59,0.31,0.29,-3.91,-0.03,14,4.96,0,0
+-6.05,-0.03,0.02,6.6,2.48,0.59,0.48,-5.89,-0.02,14,2.74,0,0
+-3.58,0,0.04,12,4.39,2.8,2.83,-3.59,0,14,5.64,0,0
+-2.66,-0.13,0.05,7.9,6.1,0.22,0.11,-2.66,-0.05,5,6.38,1,0
+-2.24,0.05,0.03,6.8,4.91,0.07,0.22,-2.85,0.02,5,4.82,1,0
+-2.48,-0.07,0.05,16,6.25,0.3,0.12,-2.32,-0.04,9,6.54,0,0
+-2.2,0.01,0.07,8.4,5.53,2.68,2.62,-2.24,0.01,14,6.49,0,0
+-1.97,0,0.02,3.9,6.14,0,0,-1.97,0,1,6.14,1,0
+-3.37,-0.11,0.06,17.1,5.38,0.55,0.28,-3.37,-0.06,11,5.99,0,0
+-2.54,-0.02,0.09,26.1,5.61,0.25,0.34,-2.44,-0.01,14,5.74,0,0
+-1.4,0.05,0.01,2.3,5.78,0.3,0.12,-1.74,0.03,14,5.48,0,0
+-5.67,-0.04,0.02,6.9,3.02,0.48,0.25,-5.46,-0.03,14,3.34,0,0
+-3,-0.02,0.04,15.8,5.27,0.27,0.29,-2.92,-0.01,14,5.39,0,0
+-3.89,0.03,0.03,14,3.76,0.48,0.34,-4.07,0.02,13,3.61,0,0
+-4.46,-0.01,0.01,4.3,3.65,0.25,0.28,-4.43,0,14,3.72,0,0
+-5.6,-0.12,0.02,7.5,3.16,0.9,0.27,-5.6,-0.08,14,4.12,0,0
+-0.91,0.05,0.05,14.5,6.24,0.32,0.33,-1.25,0.03,14,5.95,0,0
+-4.61,-0.02,0.05,8.1,3.76,0.35,0.33,-4.51,-0.01,14,3.91,0,0
+-3.94,0,0.07,22.2,4.17,0.3,0.29,-3.92,0,14,4.2,0,0
+-4.42,-0.02,0.03,17.1,3.99,0.3,0.18,-4.31,-0.01,14,4.14,0,0
+-1.58,0.01,0.03,19.8,6.24,0.33,0.22,-1.66,0.01,14,6.15,0,0
+-6.56,-0.01,0.04,10.3,1.69,0.45,0.42,-6.51,-0.01,14,1.79,0,0
+-5.71,-0.04,0.02,11,2.93,0.49,0.26,-5.52,-0.03,14,3.23,0,0
+-1.52,-0.1,0.03,14.6,7,0.59,0.24,-1.52,-0.06,12,7.6,0,0
+-2.91,-0.01,0.02,5,5.28,0.29,0.22,-2.85,-0.01,14,5.36,0,0
+-2.27,-0.03,0.03,7.9,6.15,0.32,0.39,-2.12,-0.02,14,6.37,0,0
+-4.24,-0.1,0.04,14.5,4.53,0.59,0.17,-4.24,-0.06,10,5.06,0,0
+-5.32,0,0.11,18.6,2.7,0.25,0.25,-5.35,0,14,2.68,0,0
+-2.66,0,0.03,9.3,5.45,0,0,-2.66,0,1,5.45,1,0
+-3.42,-0.01,0.02,5.2,4.62,0.44,0.38,-3.37,-0.01,14,4.69,0,0
+-2.99,0.04,0.02,5.1,4.51,0.42,0.29,-3.22,0.02,14,4.3,0,0
+-3.18,0.01,0.05,22.5,4.74,0.15,0.22,-3.24,0.01,14,4.68,0,0
+-4.2,-0.06,0.11,13.5,4.59,0.44,0.27,-3.95,-0.03,9,4.84,0,0
+-3.35,-0.05,0.01,7.5,5.39,0.09,0.13,-2.91,-0.01,3,5.45,1,0
+-4.43,-0.01,0.09,13.3,3.75,2.3,2.38,-4.38,-0.01,14,4.61,0,0
+-0.92,0,0.07,12.3,6.99,0.31,0.29,-0.91,0,14,7.02,0,0
+-3.84,-0.15,0.05,4,4.91,0.79,0.3,-3.84,-0.09,13,5.95,0,0
+-1.77,-0.06,0.06,20.2,6.99,0.13,0.18,-1.34,-0.02,3,7.09,1,0
+-3.8,-0.05,0.08,12.2,4.85,2.36,2.79,-3.61,-0.03,14,5.94,0,0
+-7.32,-0.02,0.07,20.1,1.12,0.18,0.21,-7.2,-0.01,14,1.33,0,0
+-4.05,0.01,0.08,30.9,3.95,0.22,0.26,-4.09,0,14,3.92,0,0
+-3.58,-0.02,0.03,7.9,4.8,0.49,0.32,-3.47,-0.01,14,4.97,0,0
+-3.28,0,0.04,18.9,4.74,1.61,1.59,-3.29,0,14,5.11,0,0
+-2.52,-0.08,0.08,7.8,6.03,0.62,0.21,-2.52,-0.05,14,6.64,0,0
+-4.14,-0.01,0.06,6.3,4.09,0.48,0.41,-4.06,-0.01,14,4.22,0,0
+-1.14,-0.06,0.05,8.5,7.52,0.13,0.12,-0.81,-0.02,6,7.66,1,0
+-2.34,-0.11,0.03,7.1,6.34,0.51,0.14,-2.34,-0.06,10,6.92,0,0
+-1.2,0.03,0.03,5.8,6.33,0.21,0.24,-1.38,0.02,14,6.15,0,0
+-6.94,-0.03,0.05,22.7,1.61,0.69,0.5,-6.79,-0.02,14,1.88,0,0
+-4.51,-0.07,0.03,18.3,4.23,0.46,0.24,-4.42,-0.04,14,4.71,0,0
+-5.75,-0.02,0.04,8.8,2.58,0.24,0.21,-5.67,-0.01,14,2.7,0,0
+-1.88,0,0.09,11.8,6.23,0,0,-1.88,0,1,6.23,1,0
+-1.21,-0.14,0.1,27.1,7.46,0.27,0.14,-1.21,-0.05,5,7.76,1,0
+-3.54,-0.01,0.01,4.8,4.65,0.38,0.36,-3.5,0,14,4.71,0,0
+-2.58,-0.23,0.03,12.4,6.19,0.06,0.2,-2.58,-0.06,3,6.45,1,0
+-4.5,-0.12,0.02,3.8,4.28,0.8,0.23,-4.5,-0.07,11,4.97,0,0
+-2.88,0.01,0.04,17.9,5.08,0.24,0.18,-2.92,0.01,14,5.03,0,0
+-5.25,-0.04,0.03,4.4,3.35,0.78,0.55,-5.07,-0.02,14,3.67,0,0
+-2.85,-0.1,0.04,10.6,5.93,0.04,0.04,-2.56,-0.03,3,6.03,1,0
+-1.81,-0.09,0.06,19,6.93,0.13,0.07,-1.58,-0.03,4,7.08,1,0
+-2.68,-0.19,0.02,4.6,6.1,0.3,0.04,-2.68,-0.05,3,6.31,1,0
+-1.38,0.09,0.02,8,4.98,2.93,2.68,-2.05,0.06,14,5.66,0,0
+-2.98,-0.02,0.07,24.5,5.33,0.1,0.17,-2.9,-0.01,14,5.44,0,0
+-3.19,0,0.02,5.6,4.76,3.47,3.43,-3.2,0,14,6.22,0,0
+-4.53,-0.03,0.09,28.7,4.06,0.44,0.38,-4.36,-0.02,14,4.31,0,0
+-5.12,-0.01,0.03,10.9,3.07,0.18,0.2,-5.08,0,14,3.14,0,0
+-3.58,-0.02,0.07,15.4,4.68,0.26,0.3,-3.49,-0.01,14,4.81,0,0
+-1.05,0.04,0.05,18.8,6.26,0.39,0.22,-1.33,0.03,14,6.01,0,0
+-6.91,-0.02,0.02,4.2,1.47,0.41,0.35,-6.81,-0.01,14,1.64,0,0
+-5,-0.1,0.08,21.5,3.76,0.73,0.14,-5,-0.06,14,4.53,0,0
+-5.91,-0.02,0.02,9,2.45,0.25,0.29,-5.81,-0.01,14,2.59,0,0
+-5.86,-0.01,0.04,11.4,2.44,0.32,0.32,-5.79,-0.01,14,2.57,0,0
+-4.6,-0.1,0.03,9.6,4.16,0.75,0.27,-4.6,-0.06,14,4.91,0,0
+-4.02,-0.13,0.02,8.4,4.75,0.8,0.21,-4.02,-0.07,11,5.5,0,0
+-4.34,-0.02,0.05,22.5,4.07,2.8,2.99,-4.21,-0.02,14,5.51,0,0
+-3.91,-0.02,0.11,29.1,4.35,0.28,0.26,-3.82,-0.01,14,4.48,0,0
+-0.6,0.03,0.05,3.6,6.95,0.41,0.29,-0.82,0.02,10,6.83,0,0
+-5.21,-0.12,0.08,15.6,3.57,1.14,0.39,-5.21,-0.08,14,4.5,0,0
+-1.46,0.04,0.05,17.1,6.01,0.02,0,-1.97,0.01,2,6,1,0
+-2.81,0.04,0.03,8.4,4.57,0.38,0.34,-3.09,0.03,14,4.31,0,0
+-6.71,-0.02,0.01,2.4,1.73,0.22,0.3,-6.6,-0.01,14,1.93,0,0
+-3.04,-0.06,0.02,7.5,5.74,0.09,0.1,-2.64,-0.02,4,5.84,1,0
+-3.98,0,0.14,17.5,4.15,0.22,0.24,-3.97,0,14,4.17,0,0
+-2.11,-0.08,0.03,21,6.59,0.2,0.24,-1.99,-0.04,9,6.92,0,0
+-0.14,0.04,0.06,32.3,7.14,0.43,0.37,-0.4,0.03,14,6.92,0,0
+-5.22,-0.1,0.03,8.5,3.53,0.86,0.28,-5.22,-0.06,14,4.25,0,0
+-2.4,0.06,0.06,9.2,4.57,3.1,2.72,-2.81,0.04,14,5.24,0,0
+-5.91,-0.05,0.04,9.6,2.81,0.5,0.36,-5.69,-0.03,14,3.16,0,0
+-5.19,-0.06,0.06,14,3.57,0.63,0.27,-5.08,-0.04,14,4.05,0,0
+-3.61,-0.04,0.09,26.4,4.83,0.52,0.23,-3.41,-0.03,14,5.13,0,0
+-2.23,0,0.02,3.6,5.89,0.43,0.43,-2.21,0,13,5.95,0,0
+-3.9,-0.09,0.07,15.3,4.83,0.81,0.18,-3.9,-0.06,14,5.53,0,0
+-2.13,0.05,0.03,7.1,5.06,2.69,2.54,-2.45,0.03,14,5.76,0,0
+-1.2,0.02,0.02,11.7,6.27,2.84,2.8,-1.34,0.01,14,7.29,0,0
+4.51,0.27,0.04,24.6,6.48,0.18,0.15,0.06,0.09,4,6.12,1,0
+-3.47,0,0.03,4.9,4.61,0.34,0.35,-3.47,0,14,4.63,0,0
+-3.03,0,0.04,7,4.82,0.22,0.27,-3.04,0,14,4.83,0,0
+-3.11,-0.02,0.06,39,5.06,3.39,3.54,-3.02,-0.01,14,6.85,0,0
+-4.89,-0.02,0.06,15.9,3.35,0.3,0.31,-4.8,-0.01,14,3.48,0,0
+1.26,0.17,0.04,22.7,5.68,3.38,2.43,-0.24,0.11,14,5.81,0,0
+-5.19,-0.05,0.09,9.4,3.44,0.48,0.27,-4.97,-0.03,14,3.78,0,0
+-1.63,0.05,0.07,16.8,5.52,3.47,3.24,-1.93,0.03,14,6.48,0,0
+-4.89,-0.09,0.04,11.2,3.88,0.83,0.18,-4.89,-0.06,14,4.55,0,0
+-3.27,-0.1,0.04,19.6,5.51,0.11,0.17,-3.14,-0.04,5,5.73,1,0
+-3.76,-0.02,0.03,9.1,4.5,0.37,0.23,-3.64,-0.01,14,4.67,0,0
+-0.73,0.04,0.02,5.1,6.52,0.37,0.29,-1.01,0.03,14,6.27,0,0
+-2.91,-0.02,0.05,10.2,5.35,0.32,0.32,-2.82,-0.01,14,5.47,0,0
+3.47,0.21,0.07,18.1,6.98,0.1,0,-0.39,0.04,2,6.88,1,0
+-1.39,-0.07,0.05,18.8,7.31,0.12,0.06,-1.09,-0.03,5,7.46,1,0
+-6.1,-0.01,0.06,10.1,2.12,0.26,0.29,-6.05,-0.01,14,2.19,0,0
+-2.95,0.03,0.08,22.5,4.61,0.33,0.38,-3.15,0.02,14,4.42,0,0
+-0.46,0.07,0.02,3,6.29,0.47,0.31,-0.97,0.05,14,5.87,0,0
+-5.46,-0.03,0.04,13,3.07,0.26,0.16,-5.31,-0.02,14,3.29,0,0
+-2.36,-0.11,0.08,18,6.41,0.24,0.04,-2.2,-0.04,4,6.58,1,0
+-4.61,-0.14,0.04,7.9,4.11,0.87,0.22,-4.61,-0.09,14,5.21,0,0
+-1.95,-0.27,0.04,15,6.81,0.47,0.07,-1.95,-0.07,3,7.11,1,0
+-5.07,-0.05,0.07,12.4,3.65,0.47,0.28,-4.85,-0.03,14,4,0,0
+-4.12,-0.13,0.05,4,4.65,0.73,0.17,-4.12,-0.08,11,5.4,0,0
+-4.44,-0.56,0.04,4.9,4.36,0.24,0,-4.44,-0.11,2,4.68,1,0
+-1.41,0.04,0.07,13.5,6.01,0.38,0.3,-1.65,0.02,14,5.8,0,0
+-5.18,-0.03,0.06,26.4,3.33,0.49,0.37,-5.01,-0.02,14,3.59,0,0
+4.55,0.43,0.08,28.4,5.71,0.19,0,-0.82,0.09,2,5.52,1,0
+-7.03,-0.04,0.03,8.7,1.67,0.41,0.47,-6.83,-0.03,14,2.04,0,0
+-3.71,-0.05,0.11,17.4,4.8,3.17,3.55,-3.5,-0.03,14,6.14,0,0
+-2.23,-0.39,0.02,3.7,6.54,0.18,0,-2.23,-0.08,2,6.76,1,0
+-2.51,-0.03,0.06,18.3,5.75,0.36,0.25,-2.37,-0.02,14,5.95,0,0
+-1.69,0.05,0.05,9.9,5.5,0.1,0.2,-2.37,0.01,3,5.49,1,0
+-3.04,-0.08,0.06,14.5,5.61,0.85,0.34,-3.03,-0.05,14,6.18,0,0
+-3.08,0,0.04,10.6,4.95,0.16,0.21,-3.1,0,14,4.95,0,0
+-3.44,0,0.02,5.1,4.57,0.11,0.21,-3.41,0,14,4.61,0,0
+-4.78,-0.04,0.03,14.1,3.82,0.27,0.38,-4.61,-0.02,14,4.08,0,0
+-3.5,-0.02,0.06,18.4,4.79,0.32,0.22,-3.4,-0.01,14,4.94,0,0
+-4.84,-0.01,0.02,1.9,3.38,0.3,0.29,-4.77,-0.01,14,3.47,0,0
+-3.24,0.01,0.06,18.9,4.7,0.16,0.21,-3.29,0.01,14,4.66,0,0
+-3.51,0,0.04,11.3,4.61,0,0,-3.51,0,1,4.61,1,0
+-5.38,-0.01,0.11,25.8,2.81,0.34,0.37,-5.35,0,14,2.86,0,0
+-4.01,-0.15,0.09,15.9,4.77,0.59,0.17,-4.01,-0.07,7,5.28,1,0
+-4.23,-0.02,0.04,14.3,4.19,0.41,0.38,-4.12,-0.01,14,4.36,0,0
+-4.64,-0.01,0.06,22.9,3.54,0.25,0.22,-4.57,-0.01,14,3.63,0,0
+-2.99,0,0.07,12.5,5.12,0,0,-2.99,0,1,5.12,1,0
+-3.78,-0.1,0.02,3.5,4.86,0.59,0.09,-3.78,-0.07,14,5.63,0,0
+-1.14,0,0.02,7.5,6.88,0.57,0.55,-1.13,0,10,6.92,0,0
+4.91,0.26,0.11,20.8,7.15,0.52,0.2,0.35,0.07,3,6.96,1,0
+-1.52,0.02,0.06,13.8,6.09,0.69,0.48,-1.67,0.02,14,5.96,0,0
+-1.2,-0.09,0.1,22.7,7.39,0.43,0.24,-1.12,-0.04,8,7.72,0,0
+-5.74,-0.01,0.02,5.9,2.43,0.25,0.18,-5.71,0,14,2.48,0,0
+-6.52,-0.03,0.04,9.6,2.01,0.41,0.38,-6.36,-0.02,14,2.27,0,0
+-4.26,-0.01,0.09,16.8,3.98,0.31,0.31,-4.21,-0.01,14,4.05,0,0
+-4.51,-0.03,0.02,6.7,4.03,0.52,0.3,-4.35,-0.02,14,4.29,0,0
+-5.64,-0.04,0.04,9.5,2.96,0.44,0.24,-5.45,-0.02,14,3.25,0,0
+-3.94,-0.05,0.06,22.9,4.58,0.53,0.3,-3.73,-0.03,14,4.92,0,0
+-1.11,0,0.03,19.9,6.82,0.45,0.41,-1.1,0,14,6.86,0,0
+-3.77,0,0.1,24.7,4.28,0.46,0.45,-3.77,0,14,4.3,0,0
+-4.49,-0.02,0.02,5.4,3.76,0.36,0.26,-4.38,-0.01,14,3.92,0,0
+-4.87,-0.04,0.04,7.1,3.67,0.23,0.28,-4.69,-0.02,14,3.94,0,0
+-3.03,-0.2,0.06,12,5.76,0.09,0,-2.9,-0.04,2,5.86,1,0
+-3.18,-0.06,0.05,13.6,5.42,0.5,0.33,-3,-0.04,14,5.82,0,0
+-4.26,-0.15,0.06,15.3,4.51,0.98,0.3,-4.26,-0.09,12,5.51,0,0
+-3.74,0,0.1,28.9,4.39,3.02,3.06,-3.71,0,14,5.63,0,0
+-1.45,0,0.01,2.6,6.57,0.16,0.2,-1.47,0,7,6.57,1,0
+-3.96,-0.01,0.04,20.2,4.23,0.26,0.26,-3.91,-0.01,14,4.31,0,0
+-3.12,-0.1,0.04,7.7,5.62,0.93,0.29,-3.12,-0.06,11,6.19,0,0
+-6.92,-0.01,0.06,7.6,1.38,0.24,0.24,-6.85,-0.01,14,1.5,0,0
+-1.41,0.01,0.06,17.4,6.52,0.39,0.27,-1.48,0,7,6.52,1,0
+-6.75,-0.01,0.02,10.2,1.55,0.41,0.33,-6.68,-0.01,14,1.67,0,0
+-1.88,-0.03,0.02,8.6,6.38,0.4,0.27,-1.74,-0.02,14,6.59,0,0
+-1.76,0.02,0.04,10.1,6,0.26,0.19,-1.85,0.01,14,5.9,0,0
+-4.48,-0.05,0.03,3.8,4.26,0.22,0.14,-4.26,-0.03,14,4.62,0,0
+-3.63,0,0.08,11.7,4.52,0.34,0.32,-3.61,0,14,4.55,0,0
+-4.88,-0.1,0.01,4,3.89,0.93,0.24,-4.88,-0.06,14,4.65,0,0
+-2.47,0.05,0.05,11.7,4.78,0.19,0.19,-3.02,0.02,5,4.7,1,0
+-2.18,0.03,0.04,11.3,5.47,0.44,0.36,-2.33,0.02,14,5.33,0,0
+-5.12,-0.13,0.08,19,3.66,1,0.21,-5.12,-0.08,14,4.69,0,0
+-5.85,-0.02,0.08,10.8,2.5,0.5,0.48,-5.76,-0.01,14,2.64,0,0
+-5.87,-0.02,0.03,12.5,2.53,0.38,0.33,-5.76,-0.01,14,2.7,0,0
+-4.13,-0.04,0.12,13.6,4.36,0.45,0.39,-3.95,-0.02,14,4.63,0,0
+-5.02,-0.14,0.02,3.4,3.77,0.76,0.17,-5.02,-0.08,12,4.64,0,0
+-5.71,-0.03,0.16,17,2.88,0.37,0.49,-5.55,-0.02,14,3.14,0,0
+-4.66,-0.14,0.03,15.2,4.11,0.91,0.15,-4.66,-0.09,13,5.1,0,0
+-3.45,0,0.04,6.2,4.66,0,0,-3.45,0,1,4.66,1,0
+-4.37,-0.41,0.04,20.1,4.42,0.18,0,-4.37,-0.08,2,4.64,1,0
+0.42,0.07,0.03,1.8,7.2,0.66,0.18,-0.04,0.04,14,6.81,0,0
+-1.74,0.02,0.03,6.4,5.96,0.18,0.16,-1.94,0.01,8,5.88,0,0
+-2.37,-0.17,0.09,12.7,6.38,0.27,0.11,-2.37,-0.07,5,6.76,1,0
+-4.54,-0.03,0.06,11.5,3.91,0.36,0.39,-4.4,-0.02,14,4.11,0,0
+-4.32,-0.08,0.05,20,4.44,0.71,0.19,-4.32,-0.05,14,5.03,0,0
+-3.01,0,0.15,42.2,5.1,0,0,-3.01,0,1,5.1,1,0
+-2.3,0.03,0.09,23.2,5.33,0.28,0.21,-2.46,0.02,14,5.18,0,0
+-3.11,0.03,0.02,3.8,4.47,2.24,2.07,-3.3,0.02,14,4.76,0,0
+-4.9,-0.01,0.07,15.1,3.37,0.22,0.18,-4.83,-0.01,14,3.48,0,0
+-3.9,0.03,0.07,27,3.68,0.41,0.28,-4.1,0.02,14,3.49,0,0
+-1.33,-0.08,0.06,20.2,7.37,0.18,0.03,-1.09,-0.03,5,7.54,1,0
+0.82,0.12,0.02,5.6,6.56,0.06,0,-1.15,0.02,2,6.5,1,0
+-4.27,-0.02,0.05,15.7,3.88,0.41,0.28,-4.19,-0.01,14,4,0,0
+-4.67,-0.01,0.06,9.2,3.58,0.29,0.29,-4.61,-0.01,14,3.67,0,0
+-3.86,-0.01,0.05,33.1,4.22,0.58,0.49,-3.82,-0.01,14,4.29,0,0
+-4.42,-0.02,0.06,25.1,3.89,0.27,0.31,-4.32,-0.01,14,4.03,0,0
+-3.85,-0.01,0.06,22.7,4.24,0.31,0.37,-3.78,-0.01,14,4.34,0,0
+-6.25,-0.02,0.1,13.7,2.11,0.41,0.26,-6.16,-0.01,14,2.25,0,0
+-2.04,-0.03,0.1,26.3,6.53,0.2,0.21,-1.72,-0.01,4,6.59,1,0
+-2.27,0.01,0.03,7,5.51,0.21,0.22,-2.31,0,14,5.48,0,0
+-4.69,-0.05,0.08,10.4,3.82,0.42,0.25,-4.47,-0.03,14,4.15,0,0
+-5.64,-0.04,0.05,15.3,2.99,0.5,0.27,-5.45,-0.03,14,3.29,0,0
+-3.61,-0.08,0.05,11.7,5.17,0.16,0.2,-3.38,-0.03,5,5.36,1,0
+-2.52,-0.16,0.02,2.4,6.05,1.03,0.15,-2.52,-0.1,14,7.28,0,0
+-4.24,-0.01,0.04,12,4.04,2.74,2.73,-4.17,-0.01,14,5.08,0,0
+-4.7,-0.04,0.05,12.8,3.83,2.4,2.69,-4.52,-0.02,14,4.66,0,0
+-4.02,-0.01,0.1,13.4,4.27,0.16,0.25,-3.95,-0.01,14,4.37,0,0
+-1.9,0.06,0.03,9,5.2,0.38,0.26,-2.29,0.04,14,4.87,0,0
+-3.23,0.02,0.02,7.5,4.47,0.43,0.33,-3.38,0.02,14,4.33,0,0
+-3.2,-0.01,0.08,24.5,4.89,0.35,0.35,-3.16,0,14,4.96,0,0
+-0.64,0.05,0.05,16.3,6.57,0.43,0.36,-0.94,0.03,14,6.3,0,0
+-4.01,-0.02,0.11,14.8,4.32,0.31,0.25,-3.92,-0.01,14,4.44,0,0
+-3.36,0.04,0.03,12.4,3.8,0.58,0.33,-3.63,0.03,14,3.56,0,0
+-3.67,-0.03,0.08,25.7,4.9,0.38,0.2,-3.5,-0.02,14,5.15,0,0
+-1.04,0.01,0.02,8.4,6.74,0.36,0.29,-1.11,0.01,14,6.68,0,0
+-4.73,-0.02,0.03,12.7,3.63,0.29,0.22,-4.61,-0.01,14,3.8,0,0
+-4.41,-0.03,0.01,9.1,4.08,0.32,0.29,-4.24,-0.02,14,4.33,0,0
+-2.27,0.04,0.04,9.6,5.15,0.42,0.35,-2.53,0.02,14,4.92,0,0
+-4.38,-0.02,0.05,14.9,4.07,0.42,0.27,-4.25,-0.01,12,4.22,0,0
+-6.65,-0.02,0.06,22,1.68,0.36,0.25,-6.57,-0.01,14,1.82,0,0
+-0.9,-0.08,0.04,14.4,7.81,0.16,0.07,-0.53,-0.02,3,7.9,1,0
+-2.68,0.01,0.05,15.4,5.22,0.33,0.27,-2.75,0.01,14,5.16,0,0
+-4.53,-0.09,0.02,12.9,4.2,0.67,0.31,-4.53,-0.06,14,4.87,0,0
+-3.97,-0.04,0.09,15.8,4.48,3.69,3.95,-3.8,-0.02,14,6.42,0,0
+-5.02,-0.02,0.05,12.2,3.35,0.26,0.25,-4.92,-0.01,14,3.49,0,0
+-1.9,-0.01,0.11,21.7,6.13,0.32,0.37,-1.84,-0.01,14,6.21,0,0
+-2.27,-0.01,0.08,19.4,5.95,0.3,0.35,-2.2,-0.01,14,6.05,0,0
+-6.79,-0.02,0.05,16.5,1.55,0.41,0.32,-6.71,-0.01,14,1.7,0,0
+-4.06,-0.16,0.07,9.3,4.73,0.08,0,-3.84,-0.03,2,4.81,1,0
+-0.14,0.04,0.02,4.6,7.19,0.32,0.27,-0.38,0.02,14,6.97,0,0
+-7.08,-0.02,0.03,20.1,1.37,0.15,0.22,-6.96,-0.02,14,1.58,0,0
+-2.44,-0.09,0.04,12.3,6.1,0.37,0.26,-2.44,-0.06,14,6.74,0,0
+-4.55,-0.04,0.11,25.6,4.05,0.5,0.33,-4.37,-0.02,14,4.33,0,0
+-4.22,-0.1,0.04,13.2,4.5,0.61,0.25,-4.22,-0.06,14,5.23,0,0
+-3.01,-0.07,0.05,36.8,5.69,0.58,0.23,-2.91,-0.04,14,6.17,0,0
+-3.04,-0.09,0.06,19.8,5.54,1.05,0.32,-3.04,-0.06,14,6.26,0,0
+-1.06,0.02,0.04,11.5,6.38,2.92,2.96,-1.21,0.02,14,7.4,0,0
+-2.48,0.07,0.03,14.9,4.45,2.56,2.44,-2.94,0.04,14,4.82,0,0
+-2.12,0.02,0.05,22.8,5.5,3.16,3.1,-2.24,0.01,14,6.53,0,0
+-4.8,-0.02,0.06,32.3,3.53,0.22,0.29,-4.71,-0.01,14,3.67,0,0
+-5.08,-0.02,0.05,16.2,3.23,0.3,0.34,-4.99,-0.01,14,3.37,0,0
+-3.33,0.02,0.01,6.3,4.49,0.32,0.28,-3.43,0.01,14,4.38,0,0
+-2.18,0.09,0.07,18.8,4.19,0.28,0.25,-3.51,0.03,3,4.11,1,0
+-3,-0.01,0.02,5.7,5.25,0.4,0.42,-2.94,-0.01,14,5.34,0,0
+3.25,0.21,0.09,19.2,6.88,0.1,0,-0.51,0.04,2,6.78,1,0
+-3.7,0,0.04,17,4.42,0.43,0.42,-3.69,0,14,4.44,0,0
+0.7,0.08,0.06,11.5,7.32,0.15,0.11,-0.31,0.03,4,7.21,1,0
+-4.97,-0.03,0.02,4.9,3.53,0.3,0.29,-4.81,-0.02,14,3.78,0,0
+-1.8,-0.12,0.1,26.6,6.86,0.65,0.29,-1.8,-0.06,8,7.34,0,0
+-4.62,-0.01,0.02,3.6,3.6,0.32,0.32,-4.57,-0.01,14,3.68,0,0
+-0.18,0.03,0.01,4.2,7.12,0.37,0.38,-0.4,0.02,14,6.93,0,0
+-6.79,-0.04,0.07,21.9,1.86,0.69,0.53,-6.61,-0.02,14,2.19,0,0
+-5.47,-0.05,0.05,13.8,3.28,0.44,0.48,-5.26,-0.03,14,3.68,0,0
+-5.12,-0.02,0.06,33.1,3.19,0.23,0.22,-5.04,-0.01,14,3.31,0,0
+-1.15,-0.03,0.03,2.7,7.05,0.31,0.28,-1.02,-0.02,14,7.24,0,0
+-3.21,-0.25,0.14,32.1,5.57,0.21,0.03,-3.21,-0.07,3,5.85,1,0
+-0.61,0.02,0.04,5.7,7.15,0.35,0.25,-0.84,0.01,3,7.15,1,0
+-6.78,-0.04,0.12,34.7,1.95,0.37,0.32,-6.57,-0.03,14,2.3,0,0
+-6,-0.11,0.04,4.3,2.76,0.93,0.24,-6,-0.07,14,3.63,0,0
+-3.96,0,0.06,11.2,4.19,0.26,0.26,-3.93,0,14,4.23,0,0
+-2.98,-0.02,0.06,24.2,5.15,3.24,3.4,-2.88,-0.01,14,6.78,0,0
+-3.27,-0.1,0.04,14.5,5.45,0.76,0.18,-3.27,-0.07,14,6.21,0,0
+-6.6,-0.01,0.03,24.8,1.71,0.13,0.1,-6.53,-0.01,14,1.82,0,0
+-1.07,0.07,0.06,21.8,5.82,0.58,0.24,-1.71,0.03,8,5.6,0,0
+-6.04,-0.04,0.04,16,2.59,0.33,0.25,-5.86,-0.02,14,2.88,0,0
+-4.39,-0.03,0.03,6.9,4.1,0.27,0.27,-4.14,-0.01,4,4.17,1,0
+-1.54,0.07,0.05,17.5,5.33,2.71,2.38,-2.01,0.04,14,5.69,0,0
+-5.4,0,0.05,17.6,2.6,0.53,0.51,-5.43,0,14,2.59,0,0
+-3.63,0.03,0.04,12.7,3.96,0.15,0.27,-3.83,0.02,14,3.78,0,0
+-3.99,-0.05,0.08,15.8,4.8,0.09,0.01,-3.53,-0.01,3,4.85,1,0
+-7.34,-0.02,0.15,25,1.04,0.41,0.25,-7.24,-0.01,14,1.21,0,0
+-1.94,0,0.02,6.4,6.13,0.46,0.44,-1.94,0,12,6.16,0,0
+-0.7,0.04,0.06,18.1,6.64,0.21,0.13,-1.21,0.01,4,6.58,1,0
+-2.21,0,0.1,16.7,5.89,0,0,-2.21,0,1,5.89,1,0
+-5.03,-0.04,0.05,9.2,3.64,0.64,0.38,-4.83,-0.03,14,3.94,0,0
+-2.26,-0.11,0.09,14.1,6.26,0.9,0.34,-2.26,-0.07,14,7.09,0,0
+-2.24,0.05,0.02,5.6,4.92,2.89,2.93,-2.59,0.03,14,5.75,0,0
+-1.88,-0.11,0.03,6.1,6.84,0.27,0.15,-1.87,-0.05,6,7.15,1,0
+-6.98,-0.02,0.07,10.1,1.37,0.15,0.25,-6.89,-0.01,14,1.52,0,0
+-6.29,-0.03,0.06,14,2.27,0.53,0.34,-6.13,-0.02,14,2.54,0,0
+-4.97,-0.03,0.04,17,3.57,0.33,0.34,-4.81,-0.02,14,3.81,0,0
+-1.59,-0.01,0.01,3.1,6.54,0.3,0.26,-1.53,-0.01,14,6.62,0,0
+-3.25,-0.06,0.03,7.2,5.49,0.5,0.18,-3.08,-0.04,14,5.89,0,0
+-4.22,0.02,0.05,16.5,3.64,0.27,0.19,-4.36,0.01,7,3.6,1,0
+-5.49,-0.05,0.03,16,3.2,0.51,0.27,-5.29,-0.03,14,3.6,0,0
+-3.73,0,0.07,19.8,4.25,0.3,0.3,-3.71,0,14,4.29,0,0
+-3.5,-0.1,0.04,12.7,5.04,0.88,0.27,-3.5,-0.07,14,5.82,0,0
+-1.26,-0.3,0.03,9,7.49,0.14,0,-1.26,-0.06,2,7.66,1,0
+-6.9,-0.04,0.08,35.8,1.74,0.29,0.22,-6.72,-0.02,14,2.06,0,0
+-3.53,-0.2,0.02,2.2,5.26,0.09,0,-3.4,-0.04,2,5.37,1,0
+-2.25,0.03,0.06,14.5,5.32,0.48,0.58,-2.44,0.02,14,5.16,0,0
+-4.9,-0.12,0.05,6.8,3.89,0.3,0.4,-4.77,-0.04,4,4.11,1,0
+-2.46,-0.23,0.03,15.1,6.29,0.69,0.18,-2.46,-0.09,5,6.81,1,0
+-3.39,-0.02,0.05,12.8,4.9,2.87,2.99,-3.27,-0.01,14,5.83,0,0
+-6.05,-0.04,0.02,13.1,2.64,0.46,0.18,-5.85,-0.03,14,2.95,0,0
+-3.99,-0.13,0.08,17.8,4.76,0.76,0.26,-3.99,-0.08,14,5.73,0,0
+-5.51,-0.02,0.04,9.7,2.85,0.3,0.24,-5.39,-0.01,14,3.02,0,0
+-4.14,-0.12,0.05,26,4.51,1.09,0.32,-4.14,-0.08,14,5.46,0,0
+-1.51,0.05,0.03,19.5,5.61,0.39,0.18,-1.88,0.03,14,5.29,0,0
+-3.66,0,0.02,6.6,4.44,0.22,0.27,-3.65,0,14,4.47,0,0
+-5.31,-0.02,0.06,19.8,3.09,0.32,0.27,-5.21,-0.01,14,3.24,0,0
+-2.9,-0.1,0.05,25.4,5.75,0.85,0.36,-2.9,-0.07,14,6.52,0,0
+-4.27,0,0.04,15,3.82,0.37,0.32,-4.27,0,14,3.83,0,0
+-3.24,0.01,0.06,9,4.65,0.29,0.23,-3.34,0.01,10,4.6,0,0
+-2.13,-0.01,0.05,7.1,6.13,0.23,0.2,-2.05,-0.01,13,6.23,0,0
+-3.94,0.02,0.09,24.3,3.8,0.43,0.33,-4.08,0.01,14,3.67,0,0
+-4.49,-0.08,0.04,7.4,4.23,0.64,0.23,-4.47,-0.05,14,4.79,0,0
+-2.73,-0.02,0.11,25.5,5.52,0.34,0.22,-2.62,-0.01,14,5.68,0,0
+-4.34,-0.08,0.02,2.5,4.42,0.79,0.36,-4.34,-0.05,14,5.04,0,0
+-6.32,-0.03,0.04,3,2.2,0.35,0.23,-6.18,-0.02,14,2.44,0,0
+-4.7,-0.01,0.16,28,3.62,0.18,0.18,-4.62,-0.01,14,3.73,0,0
+-4.43,-0.09,0.04,10.6,4.34,0.51,0.24,-4.43,-0.06,14,5,0,0
+-1.91,0.06,0.13,21.8,5.08,1.92,1.78,-2.3,0.04,14,5.25,0,0
+-0.07,0.06,0.07,29.5,7,0.06,0.07,-0.77,0.02,4,6.92,1,0
+-4.85,-0.04,0.02,3,3.77,0.4,0.44,-4.66,-0.03,14,4.07,0,0
+-3.64,-0.1,0.06,24.6,5,0.57,0.14,-3.64,-0.06,14,5.74,0,0
+-3.22,0.05,0.06,17.4,4.04,0.47,0.3,-3.55,0.03,14,3.74,0,0
+-4.77,-0.03,0.01,4.4,3.7,3.17,3.42,-4.62,-0.02,14,4.92,0,0
+-4.63,-0.04,0.02,10.3,3.89,0.37,0.4,-4.46,-0.02,14,4.15,0,0
+-7.58,-0.03,0.03,4.5,0.95,0.41,0.28,-7.43,-0.02,14,1.23,0,0
+-2.68,0,0.12,29.7,5.31,2.76,2.77,-2.67,0,14,6.24,0,0
+-6.55,-0.01,0.03,9.3,1.66,0.43,0.39,-6.51,0,14,1.74,0,0
+-3.88,-0.03,0.1,11.3,4.62,0.36,0.31,-3.73,-0.02,14,4.85,0,0
+-2.93,0,0.06,21.5,5.21,0.34,0.36,-2.9,0,14,5.25,0,0
+"""
+
+# Parse the embedded training rows into standardised (vector, label) pairs.
+TRAIN_STD = []
+for _line in TRAIN_DATA.strip().splitlines():
+    _parts = _line.split(",")
+    if len(_parts) != 13:
+        continue
+    _vals = [float(_x) for _x in _parts[:12]]
+    _vec = tuple((_vals[i] - KNN_MU[i]) / KNN_SD[i] for i in range(12))
+    TRAIN_STD.append((_vec, int(_parts[12])))
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv))
+    main()
